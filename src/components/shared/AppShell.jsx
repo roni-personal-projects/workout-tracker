@@ -55,6 +55,7 @@ export default function AppShell({ session }) {
             <Route path="/schedule" element={<ScheduleBuilder session={session} />} />
             <Route path="/exercises" element={<ExerciseLibrary session={session} />} />
             <Route path="/dashboard" element={<Dashboard session={session} />} />
+            <Route path="/analytics" element={<Dashboard session={session} />} />
             <Route path="/settings" element={<SettingsScreen session={session} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

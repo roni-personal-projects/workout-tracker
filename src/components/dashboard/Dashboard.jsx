@@ -6,6 +6,8 @@ import CardioTrends from './CardioTrends';
 import MuscleGroupChart from './MuscleGroupChart';
 import SessionConsistency from './SessionConsistency';
 import ExerciseConsistency from './ExerciseConsistency';
+import CompoundingTonnage from './CompoundingTonnage';
+import AccountabilityMirror from './AccountabilityMirror';
 
 export default function Dashboard({ session }) {
   const [timeRange, setTimeRange] = useState('3months');
@@ -20,11 +22,14 @@ export default function Dashboard({ session }) {
   };
 
   return (
-    <div className="max-w-6xl mx-auto pb-10">
-      <div className="mb-6 flex flex-col md:flex-row justify-between items-start md:items-end border-b border-[var(--bg-border)] pb-4 gap-4">
+    <div className="max-w-6xl mx-auto pb-12 space-y-8">
+      {/* Page Title & Controls */}
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-end border-b border-[var(--bg-border)] pb-4 gap-4">
         <div>
-          <h2 className="text-3xl m-0 font-bold uppercase tracking-tight">Dashboard</h2>
-          <p className="text-[var(--text-secondary)] font-mono text-xs mt-1 uppercase tracking-widest">Performance Analytics</p>
+          <h2 className="text-3xl m-0 font-bold uppercase tracking-tight">Analytics & Dashboard</h2>
+          <p className="text-[var(--text-secondary)] font-mono text-xs mt-1 uppercase tracking-widest">
+            Behavioral Overload, Compounding Tonnage & Raw Accountability
+          </p>
         </div>
         
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 w-full md:w-auto">
@@ -64,9 +69,16 @@ export default function Dashboard({ session }) {
         </div>
       </div>
 
+      {/* CORE PILLAR 4: Compounding Tonnage & Physical Milestones */}
+      <CompoundingTonnage session={session} />
+
+      {/* CORE PILLAR 6: The Accountability Mirror & Muscle Neglect Radar */}
+      <AccountabilityMirror session={session} />
+
+      {/* Classical Grid Performance Metrics */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         
-        {/* Top Row: Volume & PRs */}
+        {/* Top Row: Volume by Exercise & PRs */}
         <div className="lg:col-span-2">
           <VolumeChart {...commonProps} />
         </div>

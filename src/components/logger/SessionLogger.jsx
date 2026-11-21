@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight } from 'lucide-react';
+import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight, Zap, Flame, Trophy, Sparkles, Copy, Check } from 'lucide-react';
 import SetRow from './SetRow';
 import CardioBlock from './CardioBlock';
 import ExerciseSelector from './ExerciseSelector';
+import CookieJarModal from './CookieJarModal';
+import { evaluateDoubleProgression, getGhostSet } from '../../utils/overloadEngine';
 
 export default function SessionLogger({ session, workoutName, existingSessionId, initialExercises, initialDate, onClose }) {
   const [loading, setLoading] = useState(true);
@@ -12,6 +14,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
   const [sessionDate, setSessionDate] = useState(initialDate || new Date().toISOString().split('T')[0]);
   const [notes, setNotes] = useState('');
   const [customWorkoutName, setCustomWorkoutName] = useState(workoutName || '');
+  const [isMicroSession, setIsMicroSession] = useState(false);
   
   // Array of exercise objects containing their sets
   const [sessionExercises, setSessionExercises] = useState([]);
@@ -22,6 +25,12 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
   
   // Historical data for PR detection: { exercise_id: { maxWeightReps: number } }
   const [prData, setPrData] = useState({});
+  // Historical data for previous session sets: { exercise_id: [ sets ] }
+  const [previousSetsMap, setPreviousSetsMap] = useState({});
+
+  // Cookie Jar Modal State
+  const [cookieJarOpen, setCookieJarOpen] = useState(false);
+  const [cookieJarExercise, setCookieJarExercise] = useState({ id: null, name: '' });
 
   useEffect(() => {
     loadSessionData();
@@ -34,6 +43,68 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     }
   }, [sessionDate]);
 
+  // When exercises change, fetch previous sets history for ghost sets & progression
+  useEffect(() => {
+    if (sessionExercises.length > 0) {
+      fetchPreviousSessionHistory();
+    }
+  }, [sessionExercises.length, sessionDate]);
+
+  const fetchPreviousSessionHistory = async () => {
+    const exIds = sessionExercises.map(e => e.exercise_id).filter(Boolean);
+    if (exIds.length === 0) return;
+
+    try {
+      // Find sessions before sessionDate for this user
+      const { data: priorSessions } = await supabase
+        .from('sessions')
+        .select('id, session_date')
+        .eq('user_id', session.user.id)
+        .lt('session_date', sessionDate)
+        .order('session_date', { ascending: false })
+        .limit(20);
+
+      if (!priorSessions || priorSessions.length === 0) return;
+
+      const priorSessionIds = priorSessions.map(s => s.id);
+      const sessionDateMap = {};
+      priorSessions.forEach(s => sessionDateMap[s.id] = s.session_date);
+
+      const { data: priorSets } = await supabase
+        .from('session_sets')
+        .select('*')
+        .in('session_id', priorSessionIds)
+        .in('exercise_id', exIds)
+        .order('created_at', { ascending: true });
+
+      if (priorSets && priorSets.length > 0) {
+        // Group by exercise_id -> find the most recent session containing that exercise
+        const historyMap = {};
+        
+        exIds.forEach(id => {
+          const setsForEx = priorSets.filter(s => s.exercise_id === id);
+          if (setsForEx.length === 0) return;
+
+          // Find the most recent session_id among these sets
+          const mostRecentSessionId = setsForEx.reduce((latestId, currentSet) => {
+            if (!latestId) return currentSet.session_id;
+            const dateA = sessionDateMap[latestId] || '';
+            const dateB = sessionDateMap[currentSet.session_id] || '';
+            return dateB > dateA ? currentSet.session_id : latestId;
+          }, null);
+
+          if (mostRecentSessionId) {
+            historyMap[id] = setsForEx.filter(s => s.session_id === mostRecentSessionId);
+          }
+        });
+
+        setPreviousSetsMap(historyMap);
+      }
+    } catch (err) {
+      console.error('Error fetching prior sets for ghost values:', err);
+    }
+  };
+
   const loadTemplateForDate = async () => {
     const dayOfWeek = new Date(sessionDate).getDay();
     
@@ -43,7 +114,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
       .select('id, workout_name')
       .eq('user_id', session.user.id)
       .eq('day_of_week', dayOfWeek)
-      .single();
+      .maybeSingle();
 
     if (dayData) {
       setCustomWorkoutName(dayData.workout_name || '');
@@ -60,6 +131,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           muscle_group: de.exercises.muscle_group,
           exercise_type: de.exercises.exercise_type,
           tracking_type: de.exercises.tracking_type || 'Weight & Reps',
+          target_min_reps: de.target_min_reps || de.exercises?.min_reps || 8,
+          target_max_reps: de.target_max_reps || de.exercises?.max_reps || 12,
           sets: Array.from({ length: de.target_sets || 3 }).map((_, i) => ({
             ...createEmptySet(i + 1),
             weight: de.target_weight || ''
@@ -69,7 +142,6 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
       }
     } else {
       setCustomWorkoutName('');
-      // If no template, just clear
       setSessionExercises([]);
     }
   };
@@ -105,8 +177,6 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     }
     setPrData(prMap);
 
-    setPrData(prMap);
-
     if (existingSessionId) {
       // Load existing session
       const { data: sessionInfo } = await supabase.from('sessions').select('*').eq('id', existingSessionId).single();
@@ -114,11 +184,12 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
         setNotes(sessionInfo.notes || '');
         setSessionDate(sessionInfo.session_date);
         setCustomWorkoutName(sessionInfo.workout_name || '');
+        setIsMicroSession(sessionInfo.is_micro_session || sessionInfo.workout_name?.includes('⚡') || false);
       }
 
       const { data: sets } = await supabase
         .from('session_sets')
-        .select('*, exercises(tracking_type)')
+        .select('*, exercises(tracking_type, min_reps, max_reps)')
         .eq('session_id', existingSessionId)
         .order('created_at');
       const { data: cardio } = await supabase.from('cardio_logs').select('*').eq('session_id', existingSessionId).order('created_at');
@@ -133,6 +204,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
               exercise_id: set.exercise_id,
               exercise_name: set.exercise_name,
               tracking_type: set.exercises?.tracking_type || 'Weight & Reps',
+              target_min_reps: set.exercises?.min_reps || 8,
+              target_max_reps: set.exercises?.max_reps || 12,
               sets: []
             });
           }
@@ -157,6 +230,9 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
         exercise_name: ex.name,
         muscle_group: ex.muscle_group,
         exercise_type: ex.exercise_type,
+        tracking_type: ex.tracking_type || 'Weight & Reps',
+        target_min_reps: ex.target_min_reps || ex.min_reps || 8,
+        target_max_reps: ex.target_max_reps || ex.max_reps || 12,
         sets: Array.from({ length: ex.target_sets || 3 }).map((_, i) => ({
           ...createEmptySet(i + 1),
           weight: ex.target_weight || ''
@@ -164,7 +240,6 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
       }));
       setSessionExercises(templateExs);
     } else if (!existingSessionId) {
-      // Load template for the initial date
       await loadTemplateForDate();
     }
     
@@ -178,6 +253,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
       muscle_group: exercise.muscle_group,
       exercise_type: exercise.exercise_type,
       tracking_type: exercise.tracking_type || 'Weight & Reps',
+      target_min_reps: exercise.min_reps || 8,
+      target_max_reps: exercise.max_reps || 12,
       sets: [createEmptySet(1)]
     }]);
     setShowExerciseModal(false);
@@ -213,16 +290,59 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
   const removeSet = (exerciseIndex, setIndex) => {
     const newExs = [...sessionExercises];
     newExs[exerciseIndex].sets.splice(setIndex, 1);
-    
-    // Update set numbers
     newExs[exerciseIndex].sets.forEach((s, idx) => s.set_number = idx + 1);
-    
     setSessionExercises(newExs);
   };
 
   const updateSet = (exerciseIndex, setIndex, field, value) => {
     const newExs = [...sessionExercises];
     newExs[exerciseIndex].sets[setIndex][field] = value;
+    setSessionExercises(newExs);
+  };
+
+  // 1-Tap "Match Prev Set"
+  const matchPrevSet = (exerciseIndex, setIndex) => {
+    const ex = sessionExercises[exerciseIndex];
+    const prevSets = previousSetsMap[ex.exercise_id];
+    const ghost = getGhostSet(prevSets, setIndex + 1);
+    if (!ghost) return;
+
+    const newExs = [...sessionExercises];
+    if (ghost.weight !== '') newExs[exerciseIndex].sets[setIndex].weight = ghost.weight;
+    if (ghost.reps !== '') newExs[exerciseIndex].sets[setIndex].reps = ghost.reps;
+    if (ghost.rpe !== '') newExs[exerciseIndex].sets[setIndex].rpe = ghost.rpe;
+    setSessionExercises(newExs);
+  };
+
+  // 1-Tap "Match All Previous Sets" for an exercise
+  const matchAllPrevSetsForExercise = (exerciseIndex) => {
+    const ex = sessionExercises[exerciseIndex];
+    const prevSets = previousSetsMap[ex.exercise_id];
+    if (!prevSets || prevSets.length === 0) return;
+
+    const newExs = [...sessionExercises];
+    newExs[exerciseIndex].sets = prevSets.map((ps, idx) => ({
+      id: `temp-${Date.now()}-${idx}`,
+      set_number: idx + 1,
+      weight: ps.weight !== null && ps.weight !== undefined ? String(ps.weight) : '',
+      reps: ps.reps !== null && ps.reps !== undefined ? String(ps.reps) : '',
+      rpe: ps.rpe !== null && ps.rpe !== undefined ? String(ps.rpe) : ''
+    }));
+    setSessionExercises(newExs);
+  };
+
+  // Apply Double Progression Recommendation (+2.5 kg & min reps)
+  const applyDoubleProgression = (exerciseIndex, recommendation) => {
+    if (!recommendation) return;
+    const newExs = [...sessionExercises];
+    const ex = newExs[exerciseIndex];
+
+    ex.sets = ex.sets.map(s => ({
+      ...s,
+      weight: String(recommendation.suggestedWeight),
+      reps: String(recommendation.suggestedReps),
+      rpe: ''
+    }));
     setSessionExercises(newExs);
   };
 
@@ -256,13 +376,11 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     try {
       const { error } = await supabase.from('sessions').delete().eq('id', sessionId);
       if (error) {
-        console.error('Delete error:', error);
         alert(`Error deleting session: ${error.message || 'Unknown error'}`);
       } else {
         onClose();
       }
     } catch (err) {
-      console.error('Catch error:', err);
       alert('An unexpected error occurred during deletion.');
     } finally {
       setSaving(false);
@@ -274,29 +392,56 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     
     try {
       let currentSessionId = sessionId;
+      const sessionPayload = {
+        user_id: session.user.id,
+        session_date: sessionDate,
+        workout_name: customWorkoutName,
+        notes: notes,
+        is_micro_session: isMicroSession
+      };
       
       if (!currentSessionId) {
-        // Create the session now
-        const { data, error } = await supabase.from('sessions').insert([{
-          user_id: session.user.id,
-          session_date: sessionDate,
-          workout_name: customWorkoutName,
-          notes: notes
-        }]).select().single();
+        const { data, error } = await supabase
+          .from('sessions')
+          .insert([sessionPayload])
+          .select()
+          .single();
         
-        if (error) throw error;
-        currentSessionId = data.id;
+        if (error) {
+          // If is_micro_session column missing, retry without it
+          const { data: fbData, error: fbErr } = await supabase
+            .from('sessions')
+            .insert([{
+              user_id: session.user.id,
+              session_date: sessionDate,
+              workout_name: customWorkoutName,
+              notes: notes
+            }])
+            .select()
+            .single();
+          if (fbErr) throw fbErr;
+          currentSessionId = fbData.id;
+        } else {
+          currentSessionId = data.id;
+        }
         setSessionId(currentSessionId);
       } else {
-        // Update session notes, date, and workout name
-        await supabase.from('sessions').update({ 
-          notes, 
-          session_date: sessionDate, 
-          workout_name: customWorkoutName 
-        }).eq('id', currentSessionId);
+        // Update session
+        const { error: upErr } = await supabase
+          .from('sessions')
+          .update(sessionPayload)
+          .eq('id', currentSessionId);
+        
+        if (upErr) {
+          await supabase.from('sessions').update({ 
+            notes, 
+            session_date: sessionDate, 
+            workout_name: customWorkoutName 
+          }).eq('id', currentSessionId);
+        }
       }
       
-      // We will delete all existing sets/cardio for this session and insert new ones to avoid complex diffing
+      // Delete old sets and cardio to prevent duplicates
       await supabase.from('session_sets').delete().eq('session_id', currentSessionId);
       await supabase.from('cardio_logs').delete().eq('session_id', currentSessionId);
       
@@ -335,7 +480,6 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
         if (error) throw new Error(`Cardio Insert Error: ${error.message || JSON.stringify(error)}`);
       }
 
-      // Flash green effect can be done by changing button state briefly
       setTimeout(() => {
         onClose();
       }, 500);
@@ -348,6 +492,11 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     }
   };
 
+  const openCookieJarFor = (exerciseId, exerciseName) => {
+    setCookieJarExercise({ id: exerciseId, name: exerciseName });
+    setCookieJarOpen(true);
+  };
+
   if (loading) {
     return (
       <div className="flex justify-center items-center h-full">
@@ -358,10 +507,15 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
 
   return (
     <div className="fixed inset-0 z-50 bg-[var(--bg-base)] overflow-y-auto">
-      <div className="sticky top-0 z-10 bg-[var(--bg-surface)] border-b border-[var(--bg-border)] px-4 py-3 flex justify-between items-center">
-        <button onClick={onClose} className="text-[var(--text-secondary)] flex items-center gap-1 font-mono uppercase text-xs tracking-wider">
+      {/* Sticky Top Header */}
+      <div className="sticky top-0 z-20 bg-[var(--bg-surface)] border-b border-[var(--bg-border)] px-4 py-3 flex justify-between items-center shadow-lg">
+        <button 
+          onClick={onClose} 
+          className="text-[var(--text-secondary)] hover:text-white flex items-center gap-1 font-mono uppercase text-xs tracking-wider"
+        >
           <ChevronLeft size={16} /> Back
         </button>
+
         <div className="flex flex-col items-center flex-1 text-center px-2">
           <input 
             type="text"
@@ -373,7 +527,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           <div className="relative mt-1">
             <button 
               onClick={() => setShowDatePicker(true)}
-              className="bg-[var(--bg-elevated)] border border-[var(--bg-border)] rounded-full px-4 py-1 text-[10px] font-mono text-[var(--accent-primary)] uppercase flex items-center gap-2 hover:border-[var(--accent-primary)] transition-all shadow-sm active:scale-95"
+              className="bg-[var(--bg-elevated)] border border-[var(--bg-border)] rounded-full px-4 py-0.5 text-[10px] font-mono text-[var(--accent-primary)] uppercase flex items-center gap-2 hover:border-[var(--accent-primary)] transition-all shadow-sm active:scale-95"
             >
               <Calendar size={12} />
               {new Date(sessionDate).toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' })}
@@ -456,91 +610,197 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
             )}
           </div>
         </div>
-        <button 
-          onClick={handleSaveSession} 
-          disabled={saving}
-          className="iron-button-primary py-1 px-3 flex items-center gap-1 text-sm"
-        >
-          <Save size={16} /> {saving ? '...' : 'Save'}
-        </button>
+
+        {/* Action Header Buttons: Cookie Jar + Save */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openCookieJarFor(null, '')}
+            className="px-2.5 py-1.5 rounded bg-[var(--bg-elevated)] border border-[var(--accent-primary)]/40 hover:border-[var(--accent-primary)] text-[var(--accent-primary)] font-mono text-xs uppercase font-bold flex items-center gap-1.5 transition-all shadow-sm active:scale-95"
+            title="Open David Goggins Cookie Jar & Glory Vault"
+          >
+            <Flame size={15} className="animate-pulse" />
+            <span className="hidden sm:inline">Cookie Jar</span>
+          </button>
+
+          <button 
+            onClick={handleSaveSession} 
+            disabled={saving}
+            className="iron-button-primary py-1.5 px-3.5 flex items-center gap-1 text-sm font-bold shadow-md"
+          >
+            <Save size={16} /> {saving ? '...' : 'Save'}
+          </button>
+        </div>
       </div>
 
-      <div className="max-w-3xl mx-auto p-4 pb-24">
+      <div className="max-w-3xl mx-auto p-4 pb-24 space-y-6">
+        
         {/* Exercises */}
         <div className="space-y-6">
-          {sessionExercises.map((ex, exIndex) => (
-            <div key={ex.exercise_id + exIndex} className="iron-card border-l-4 border-l-[var(--chart-2)] p-0 overflow-hidden">
-              <div className="bg-[var(--bg-elevated)] p-3 flex justify-between items-center border-b border-[var(--bg-border)]">
-                <div>
-                  <h3 className="font-bold tracking-wide m-0">{ex.exercise_name}</h3>
-                  {(ex.muscle_group || ex.exercise_type) && (
-                    <div className="flex gap-2 mt-1">
-                      {ex.muscle_group && <span className="text-[10px] font-mono uppercase text-[var(--text-secondary)]">{ex.muscle_group}</span>}
-                      {ex.exercise_type && <span className="text-[10px] font-mono uppercase text-[var(--accent-primary)]">{ex.exercise_type}</span>}
+          {sessionExercises.map((ex, exIndex) => {
+            const prevSets = previousSetsMap[ex.exercise_id] || [];
+            const evalResult = evaluateDoubleProgression(ex, prevSets, {
+              min: ex.target_min_reps,
+              max: ex.target_max_reps
+            });
+
+            return (
+              <div 
+                key={ex.exercise_id + exIndex} 
+                className="iron-card border-l-4 border-l-[var(--chart-2)] p-0 overflow-hidden shadow-lg"
+              >
+                {/* Exercise Header */}
+                <div className="bg-[var(--bg-elevated)] p-3.5 border-b border-[var(--bg-border)] space-y-2">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-bold tracking-wide text-base m-0 text-white">
+                          {ex.exercise_name}
+                        </h3>
+                        <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--bg-surface)] px-2 py-0.5 rounded border border-[var(--bg-border)]">
+                          {ex.target_min_reps || 8}–{ex.target_max_reps || 12} reps
+                        </span>
+                      </div>
+                      
+                      {(ex.muscle_group || ex.exercise_type) && (
+                        <div className="flex gap-2 mt-1">
+                          {ex.muscle_group && <span className="text-[10px] font-mono uppercase text-[var(--text-secondary)]">{ex.muscle_group}</span>}
+                          {ex.exercise_type && <span className="text-[10px] font-mono uppercase text-[var(--accent-primary)]">{ex.exercise_type}</span>}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {/* Cookie Jar for this specific movement */}
+                      <button
+                        type="button"
+                        onClick={() => openCookieJarFor(ex.exercise_id, ex.exercise_name)}
+                        className="p-1.5 text-[var(--accent-primary)] hover:bg-[var(--accent-dim)] rounded transition-colors"
+                        title="View PR Breakthroughs & Cookie Jar for this lift"
+                      >
+                        <Flame size={16} />
+                      </button>
+
+                      {/* 1-Tap Match All Previous Sets */}
+                      {prevSets.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => matchAllPrevSetsForExercise(exIndex)}
+                          className="px-2 py-1 bg-[var(--bg-surface)] border border-[var(--bg-border)] hover:border-[var(--warning)] text-[var(--text-secondary)] hover:text-[var(--warning)] rounded text-[10px] font-mono uppercase flex items-center gap-1 transition-colors"
+                          title="Copy all sets from previous week"
+                        >
+                          <Zap size={11} className="text-[var(--warning)]" />
+                          <span className="hidden sm:inline">Match All Prev</span>
+                        </button>
+                      )}
+
+                      <button 
+                        onClick={() => removeExercise(exIndex)} 
+                        className="text-[var(--text-secondary)] hover:text-[var(--accent-primary)] p-1.5"
+                        title="Remove Exercise"
+                      >
+                        <X size={18} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Micro-Target Bar */}
+                  <div className="bg-[var(--bg-surface)] px-3 py-1.5 rounded-lg border border-[var(--bg-border)]/70 flex items-center justify-between text-xs font-mono">
+                    <span className="text-[var(--text-secondary)] text-[11px] truncate">
+                      {evalResult.microTargetText}
+                    </span>
+                  </div>
+
+                  {/* Double Progression Unlocked Glowing Banner */}
+                  {evalResult.unlocked && evalResult.recommendation && (
+                    <div className="bg-gradient-to-r from-[var(--success)]/20 via-[var(--warning)]/20 to-[var(--accent-dim)] border-2 border-[var(--success)] p-3 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 shadow-[0_0_15px_rgba(72,187,120,0.25)] animate-pulse">
+                      <div className="flex items-center gap-2">
+                        <Trophy size={18} className="text-[var(--success)] shrink-0" />
+                        <div>
+                          <div className="text-xs font-mono font-bold uppercase text-[var(--success)] tracking-wider">
+                            Double Progression Unlocked!
+                          </div>
+                          <div className="text-[11px] text-[var(--text-primary)]">
+                            All sets conquered at top rep range with RPE ≤ 8. Add +{evalResult.recommendation.increment} kg today.
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => applyDoubleProgression(exIndex, evalResult.recommendation)}
+                        className="px-3 py-1.5 bg-[var(--success)] hover:bg-[#38a169] text-black font-black uppercase font-mono text-[11px] rounded-lg tracking-wider flex items-center gap-1 shrink-0 shadow transition-all active:scale-95"
+                      >
+                        Apply +{evalResult.recommendation.increment} kg 🎯
+                      </button>
                     </div>
                   )}
                 </div>
-                <button onClick={() => removeExercise(exIndex)} className="text-[var(--text-secondary)] hover:text-[var(--accent-primary)]">
-                  <X size={18} />
-                </button>
-              </div>
-              
-              <div className="p-2 sm:p-4">
-                <div className="grid grid-cols-12 gap-2 text-[10px] font-mono uppercase text-[var(--text-secondary)] mb-2 px-1 text-center">
-                  <div className="col-span-1 sm:col-span-2 text-left">Set</div>
-                  {ex.tracking_type === 'Timed' ? (
-                    <div className="col-span-6">Seconds</div>
-                  ) : ex.tracking_type === 'Reps Only' ? (
-                    <>
-                      <div className="col-span-3">BW</div>
-                      <div className="col-span-3">Reps</div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="col-span-3">{localStorage.getItem('ironlog_unit') || 'kg'}</div>
-                      <div className="col-span-3">Reps</div>
-                    </>
-                  )}
-                  <div className="col-span-3">RPE</div>
-                  <div className="col-span-2 sm:col-span-2"></div>
+                
+                {/* Sets Grid */}
+                <div className="p-2 sm:p-4">
+                  <div className="grid grid-cols-12 gap-1.5 sm:gap-2 text-[10px] font-mono uppercase text-[var(--text-secondary)] mb-2 px-1 text-center">
+                    <div className="col-span-1 sm:col-span-1 text-center">Set</div>
+                    {ex.tracking_type === 'Timed' ? (
+                      <div className="col-span-5 sm:col-span-6">Seconds (Secs)</div>
+                    ) : ex.tracking_type === 'Reps Only' ? (
+                      <>
+                        <div className="col-span-2 sm:col-span-3">BW</div>
+                        <div className="col-span-3 sm:col-span-3">Reps</div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="col-span-3 sm:col-span-3">{localStorage.getItem('ironlog_unit') || 'kg'}</div>
+                        <div className="col-span-2 sm:col-span-3">Reps</div>
+                      </>
+                    )}
+                    <div className="col-span-2 sm:col-span-2">RPE (1-10)</div>
+                    <div className="col-span-4 sm:col-span-3 text-right pr-2">Quick Action</div>
+                  </div>
+                  
+                  {ex.sets.map((set, setIndex) => {
+                    const ghost = getGhostSet(prevSets, setIndex + 1);
+
+                    return (
+                      <SetRow 
+                        key={set.id}
+                        set={set}
+                        ghostSet={ghost}
+                        trackingType={ex.tracking_type}
+                        isNewPR={(() => {
+                          const best = prData[ex.exercise_id];
+                          if (!best) return false;
+                          const trackingType = ex.tracking_type || 'Weight & Reps';
+                          let currentScore = 0;
+                          if (trackingType === 'Weight & Reps') {
+                            currentScore = (parseFloat(set.weight) || 0) * (parseInt(set.reps) || 0);
+                          } else {
+                            currentScore = parseInt(set.reps) || 0;
+                          }
+                          return currentScore > best;
+                        })()}
+                        onChange={(field, value) => updateSet(exIndex, setIndex, field, value)}
+                        onRemove={() => removeSet(exIndex, setIndex)}
+                        onMatchPrev={() => matchPrevSet(exIndex, setIndex)}
+                      />
+                    );
+                  })}
+                  
+                  <button 
+                    onClick={() => addSet(exIndex)}
+                    className="w-full mt-3 py-2 border border-dashed border-[var(--bg-border)] text-[var(--text-secondary)] rounded font-mono text-xs uppercase hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] transition-colors"
+                  >
+                    + Add Set
+                  </button>
                 </div>
-                
-                {ex.sets.map((set, setIndex) => (
-                  <SetRow 
-                    key={set.id}
-                    set={set}
-                    trackingType={ex.tracking_type}
-                    isNewPR={(() => {
-                      const best = prData[ex.exercise_id];
-                      if (!best) return false;
-                      const trackingType = ex.tracking_type || 'Weight & Reps';
-                      let currentScore = 0;
-                      if (trackingType === 'Weight & Reps') {
-                        currentScore = (parseFloat(set.weight) || 0) * (parseInt(set.reps) || 0);
-                      } else {
-                        currentScore = parseInt(set.reps) || 0;
-                      }
-                      return currentScore > best;
-                    })()}
-                    onChange={(field, value) => updateSet(exIndex, setIndex, field, value)}
-                    onRemove={() => removeSet(exIndex, setIndex)}
-                  />
-                ))}
-                
-                <button 
-                  onClick={() => addSet(exIndex)}
-                  className="w-full mt-3 py-2 border border-dashed border-[var(--bg-border)] text-[var(--text-secondary)] rounded font-mono text-xs uppercase hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] transition-colors"
-                >
-                  + Add Set
-                </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <button 
           onClick={() => setShowExerciseModal(true)}
-          className="w-full mt-6 py-4 iron-button-ghost flex justify-center items-center gap-2"
+          className="w-full py-4 iron-button-ghost flex justify-center items-center gap-2"
         >
           <Plus size={20} /> ADD EXERCISE
         </button>
@@ -562,19 +822,33 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
         
         <button 
           onClick={addCardio}
-          className="w-full mt-4 py-4 border border-dashed border-[var(--bg-border)] text-[var(--text-secondary)] rounded flex justify-center items-center gap-2 hover:border-[var(--chart-3)] hover:text-[var(--chart-3)] transition-colors uppercase font-mono text-sm tracking-wider"
+          className="w-full py-4 border border-dashed border-[var(--bg-border)] text-[var(--text-secondary)] rounded flex justify-center items-center gap-2 hover:border-[var(--chart-3)] hover:text-[var(--chart-3)] transition-colors uppercase font-mono text-sm tracking-wider"
         >
           <Plus size={16} /> ADD CARDIO
         </button>
 
-        {/* Notes */}
-        <div className="mt-8">
-          <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-2">Session Notes</label>
+        {/* Notes & Behavioral Toggles */}
+        <div className="mt-8 space-y-3">
+          <div className="flex items-center justify-between">
+            <label className="text-[10px] text-[var(--text-secondary)] font-mono uppercase font-bold">
+              Session Notes
+            </label>
+            <label className="flex items-center gap-2 text-xs font-mono text-[var(--warning)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isMicroSession}
+                onChange={e => setIsMicroSession(e.target.checked)}
+                className="accent-[var(--warning)] rounded"
+              />
+              <span>Tag as Scaled Emergency Micro-Session ⚡</span>
+            </label>
+          </div>
+
           <textarea 
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            className="w-full bg-[var(--bg-surface)] border border-[var(--bg-border)] rounded p-3 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] min-h-[100px]"
-            placeholder="How did it feel today?"
+            className="w-full bg-[var(--bg-surface)] border border-[var(--bg-border)] rounded-xl p-3 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] min-h-[90px]"
+            placeholder="How did it feel today? Any breakthroughs, pain points, or mental conquests?"
           />
         </div>
 
@@ -582,7 +856,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           <button 
             onClick={handleDeleteSession}
             disabled={saving}
-            className="w-full mt-12 py-4 flex justify-center items-center gap-2 text-[var(--error)] bg-[var(--error)]/5 border border-[var(--error)]/20 rounded-xl hover:bg-[var(--error)]/10 transition-colors uppercase font-mono text-xs tracking-[0.2em]"
+            className="w-full mt-10 py-4 flex justify-center items-center gap-2 text-[var(--error)] bg-[var(--error)]/5 border border-[var(--error)]/20 rounded-xl hover:bg-[var(--error)]/10 transition-colors uppercase font-mono text-xs tracking-[0.2em]"
           >
             <Trash2 size={16} /> Delete Entire Session
           </button>
@@ -594,6 +868,16 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           session={session} 
           onSelect={addExercise} 
           onClose={() => setShowExerciseModal(false)} 
+        />
+      )}
+
+      {/* Cookie Jar & PR Glory Vault Modal */}
+      {cookieJarOpen && (
+        <CookieJarModal
+          session={session}
+          activeExerciseId={cookieJarExercise.id}
+          activeExerciseName={cookieJarExercise.name}
+          onClose={() => setCookieJarOpen(false)}
         />
       )}
     </div>

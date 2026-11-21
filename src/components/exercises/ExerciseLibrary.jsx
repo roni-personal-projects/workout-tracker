@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { Search, Plus, Trash2, Edit2, X, Check } from 'lucide-react';
+import { Search, Plus, Trash2, Edit2, X, Check, Target } from 'lucide-react';
 
 const MUSCLE_GROUPS = ['Chest', 'Back', 'Legs', 'Shoulders', 'Arms', 'Core', 'Full Body', 'Cardio'];
 const EXERCISE_TYPES = ['Weighted', 'Bodyweight', 'Cardio', 'Timed'];
@@ -20,7 +20,9 @@ export default function ExerciseLibrary({ session }) {
     name: '', 
     muscle_group: 'Chest', 
     exercise_type: 'Weighted',
-    tracking_type: 'Weight & Reps'
+    tracking_type: 'Weight & Reps',
+    min_reps: 8,
+    max_reps: 12
   });
 
   useEffect(() => {
@@ -47,20 +49,41 @@ export default function ExerciseLibrary({ session }) {
       name: formData.name.trim(),
       muscle_group: formData.muscle_group,
       exercise_type: formData.exercise_type,
-      tracking_type: formData.tracking_type
+      tracking_type: formData.tracking_type,
+      min_reps: parseInt(formData.min_reps) || 8,
+      max_reps: parseInt(formData.max_reps) || 12
     };
 
-    if (editingId) {
-      await supabase.from('exercises').update(payload).eq('id', editingId);
-    } else {
-      await supabase.from('exercises').insert([payload]);
+    try {
+      if (editingId) {
+        const { error } = await supabase.from('exercises').update(payload).eq('id', editingId);
+        if (error) {
+          // Fallback if min_reps/max_reps columns don't exist yet
+          const fallback = { ...payload };
+          delete fallback.min_reps;
+          delete fallback.max_reps;
+          await supabase.from('exercises').update(fallback).eq('id', editingId);
+        }
+      } else {
+        const { error } = await supabase.from('exercises').insert([payload]);
+        if (error) {
+          const fallback = { ...payload };
+          delete fallback.min_reps;
+          delete fallback.max_reps;
+          await supabase.from('exercises').insert([fallback]);
+        }
+      }
+    } catch (err) {
+      console.error('Save exercise error:', err);
     }
 
     setFormData({ 
       name: '', 
       muscle_group: 'Chest', 
       exercise_type: 'Weighted',
-      tracking_type: 'Weight & Reps'
+      tracking_type: 'Weight & Reps',
+      min_reps: 8,
+      max_reps: 12
     });
     setIsCreating(false);
     setEditingId(null);
@@ -80,7 +103,9 @@ export default function ExerciseLibrary({ session }) {
       name: ex.name, 
       muscle_group: ex.muscle_group, 
       exercise_type: ex.exercise_type,
-      tracking_type: ex.tracking_type || 'Weight & Reps'
+      tracking_type: ex.tracking_type || 'Weight & Reps',
+      min_reps: ex.min_reps || 8,
+      max_reps: ex.max_reps || 12
     });
     setIsCreating(true);
   };
@@ -92,7 +117,9 @@ export default function ExerciseLibrary({ session }) {
       name: '', 
       muscle_group: 'Chest', 
       exercise_type: 'Weighted',
-      tracking_type: 'Weight & Reps'
+      tracking_type: 'Weight & Reps',
+      min_reps: 8,
+      max_reps: 12
     });
   };
 
@@ -104,27 +131,25 @@ export default function ExerciseLibrary({ session }) {
 
   return (
     <div className="max-w-4xl mx-auto pb-10">
-      <div className="flex justify-between items-end mb-6 border-b border-[var(--bg-border)] pb-2">
+      <div className="flex justify-between items-center mb-6 border-b border-[var(--bg-border)] pb-4">
         <div>
-          <h2 className="text-3xl m-0">Library</h2>
-          <p className="text-[var(--text-secondary)] font-mono text-sm mt-1">Manage your custom exercises.</p>
+          <h2 className="text-3xl font-bold uppercase tracking-tight m-0">Exercise Library</h2>
+          <p className="text-[var(--text-secondary)] font-mono text-xs uppercase tracking-widest mt-1">
+            Custom Movements & Double Progression Targets
+          </p>
         </div>
         {!isCreating && (
-          <button 
-            onClick={() => setIsCreating(true)}
-            className="iron-button-primary flex items-center gap-2"
-          >
-            <Plus size={18} />
-            <span>New</span>
+          <button onClick={() => setIsCreating(true)} className="iron-button-primary flex items-center gap-2">
+            <Plus size={18} /> Add Exercise
           </button>
         )}
       </div>
 
       {isCreating && (
-        <div className="iron-card mb-6 border-[var(--accent-primary)]">
+        <div className="iron-card mb-6 border-[var(--accent-primary)] shadow-xl">
           <h3 className="font-bold uppercase tracking-wider mb-4">{editingId ? 'Edit Exercise' : 'New Exercise'}</h3>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
-            <div>
+            <div className="md:col-span-2">
               <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-1">Name</label>
               <input 
                 type="text" 
@@ -162,8 +187,11 @@ export default function ExerciseLibrary({ session }) {
                 {EXERCISE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
               </select>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4 pt-2 border-t border-[var(--bg-border)]">
             <div>
-              <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-1">Tracking</label>
+              <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-1">Tracking Format</label>
               <select 
                 value={formData.tracking_type}
                 onChange={e => setFormData({...formData, tracking_type: e.target.value})}
@@ -174,8 +202,33 @@ export default function ExerciseLibrary({ session }) {
                 <option value="Timed">Timed</option>
               </select>
             </div>
+            <div>
+              <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-1">
+                Target Min Reps (Bottom Range)
+              </label>
+              <input 
+                type="number" 
+                value={formData.min_reps}
+                onChange={e => setFormData({...formData, min_reps: e.target.value})}
+                placeholder="8"
+                className="w-full bg-[var(--bg-base)] border border-[var(--bg-border)] rounded p-2 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-[var(--text-secondary)] font-mono uppercase mb-1">
+                Target Max Reps (Double Progression Trigger)
+              </label>
+              <input 
+                type="number" 
+                value={formData.max_reps}
+                onChange={e => setFormData({...formData, max_reps: e.target.value})}
+                placeholder="12"
+                className="w-full bg-[var(--bg-base)] border border-[var(--bg-border)] rounded p-2 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+            </div>
           </div>
-          <div className="flex justify-end gap-2">
+
+          <div className="flex justify-end gap-2 pt-2">
             <button onClick={cancelEdit} className="iron-button-ghost flex items-center gap-1">
               <X size={16} /> Cancel
             </button>
@@ -229,7 +282,12 @@ export default function ExerciseLibrary({ session }) {
           {filtered.map(ex => (
             <div key={ex.id} className="iron-card flex justify-between items-center group">
               <div>
-                <div className="font-bold tracking-wide">{ex.name}</div>
+                <div className="font-bold tracking-wide flex items-center gap-2">
+                  <span>{ex.name}</span>
+                  <span className="text-[10px] font-mono text-[var(--warning)] bg-[var(--warning)]/10 px-1.5 py-0.5 rounded border border-[var(--warning)]/20">
+                    🎯 {ex.min_reps || 8}–{ex.max_reps || 12} reps
+                  </span>
+                </div>
                 <div className="flex gap-2 mt-2">
                   <span className="text-[10px] font-mono uppercase bg-[var(--bg-elevated)] px-2 py-0.5 rounded text-[var(--text-secondary)]">
                     {ex.muscle_group}

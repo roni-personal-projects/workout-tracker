@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { Play, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Play, CheckCircle2, AlertCircle, Zap, ShieldCheck } from 'lucide-react';
 import SessionLogger from '../logger/SessionLogger';
+import EmergencyWorkoutModal from './EmergencyWorkoutModal';
 
 export default function TodayScreen({ session }) {
   const [loading, setLoading] = useState(true);
@@ -10,6 +11,7 @@ export default function TodayScreen({ session }) {
   const [todaySession, setTodaySession] = useState(null);
   const [sessionSummary, setSessionSummary] = useState(null);
   const [isLogging, setIsLogging] = useState(false);
+  const [showEmergencyModal, setShowEmergencyModal] = useState(false);
 
   useEffect(() => {
     fetchTodayData();
@@ -33,14 +35,16 @@ export default function TodayScreen({ session }) {
       // Fetch template exercises
       const { data: templateExs } = await supabase
         .from('workout_day_exercises')
-        .select('target_sets, exercises(*)')
+        .select('target_sets, target_weight, target_min_reps, target_max_reps, exercises(*)')
         .eq('workout_day_id', scheduleData.id)
         .order('order_index');
       setTemplateExercises(templateExs?.map(te => ({
         ...te.exercises,
         target_sets: te.target_sets || 3,
         target_weight: te.target_weight,
-        tracking_type: te.exercises.tracking_type || 'Weight & Reps'
+        target_min_reps: te.target_min_reps || 8,
+        target_max_reps: te.target_max_reps || 12,
+        tracking_type: te.exercises?.tracking_type || 'Weight & Reps'
       })).filter(ex => ex.id) || []);
     } else {
       setTodaySchedule({ category: 'Rest', workout_name: 'Rest Day' });
@@ -85,7 +89,8 @@ export default function TodayScreen({ session }) {
         exercises: exercisesCount.size,
         sets: sets?.length || 0,
         volume: totalVolume,
-        cardio: cardio?.length || 0
+        cardio: cardio?.length || 0,
+        isMicro: sessionData.is_micro_session || sessionData.workout_name?.includes('⚡') || sessionData.notes?.includes('Emergency')
       });
     }
 
@@ -116,13 +121,14 @@ export default function TodayScreen({ session }) {
   }
 
   const isRestDay = todaySchedule?.category === 'Rest' || !todaySchedule;
+  const isMicroSession = sessionSummary?.isMicro;
 
   return (
     <div className="max-w-2xl mx-auto pb-10">
       <h2 className="text-3xl mb-6 border-b border-[var(--bg-border)] pb-2 m-0">Today</h2>
       
       <div 
-        className="iron-card mb-8 flex flex-col items-center justify-center p-10 text-center relative overflow-hidden"
+        className="iron-card mb-8 flex flex-col items-center justify-center p-8 sm:p-10 text-center relative overflow-hidden"
         style={!isRestDay ? { borderTopWidth: '4px', borderTopColor: todaySchedule?.color || 'var(--accent-primary)' } : {}}
       >
         {!isRestDay && (
@@ -133,9 +139,9 @@ export default function TodayScreen({ session }) {
         )}
         
         <h3 className="text-sm font-mono text-[var(--text-secondary)] uppercase tracking-widest mb-2">
-          {todaySession ? 'Logged Workout' : 'Scheduled Workout'}
+          {todaySession ? (isMicroSession ? '⚡ Scaled Emergency Session' : 'Logged Workout') : 'Scheduled Workout'}
         </h3>
-        <h1 className={`text-5xl uppercase tracking-tighter m-0 ${isRestDay && !todaySession ? 'text-[var(--text-secondary)] italic' : 'text-[var(--text-primary)]'}`}>
+        <h1 className={`text-4xl sm:text-5xl uppercase tracking-tighter m-0 ${isRestDay && !todaySession ? 'text-[var(--text-secondary)] italic' : 'text-[var(--text-primary)]'}`}>
           {todaySession ? (todaySession.workout_name || 'Workout') : (todaySchedule?.workout_name || 'Rest Day')}
         </h1>
         
@@ -147,10 +153,24 @@ export default function TodayScreen({ session }) {
 
         {todaySession ? (
           <div className="mt-8 w-full">
-            <div className="flex items-center justify-center gap-2 text-[var(--success)] mb-6">
-              <CheckCircle2 size={24} />
-              <span className="font-bold tracking-wider uppercase text-lg">Session Logged</span>
-            </div>
+            {isMicroSession ? (
+              <div className="bg-[var(--warning)]/15 border border-[var(--warning)]/40 p-4 rounded-xl mb-6 flex items-center justify-center gap-3">
+                <Zap size={22} className="text-[var(--warning)] animate-pulse" />
+                <div className="text-left">
+                  <div className="text-xs font-mono font-bold uppercase text-[var(--warning)] tracking-wider">
+                    Emergency Micro-Workout Logged
+                  </div>
+                  <div className="text-xs text-[var(--text-secondary)]">
+                    Never Miss Twice: Consistency streak & athletic identity protected!
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-center gap-2 text-[var(--success)] mb-6">
+                <CheckCircle2 size={24} />
+                <span className="font-bold tracking-wider uppercase text-lg">Session Logged</span>
+              </div>
+            )}
             
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-left">
               <div className="bg-[var(--bg-base)] border border-[var(--bg-border)] p-3 rounded">
@@ -179,22 +199,48 @@ export default function TodayScreen({ session }) {
             </button>
           </div>
         ) : (
-          <div className="mt-8 w-full max-w-xs">
+          <div className="mt-8 w-full max-w-sm space-y-3">
             <button 
               onClick={() => setIsLogging(true)}
-              className="iron-button-primary w-full py-4 text-lg uppercase tracking-widest flex justify-center items-center gap-2"
+              className="iron-button-primary w-full py-4 text-lg uppercase tracking-widest flex justify-center items-center gap-2 shadow-lg shadow-[var(--accent-primary)]/20 active:scale-98 transition-all"
             >
               <Play size={20} fill="currentColor" />
-              Start Session
+              Start Full Session
             </button>
+
+            {/* 1-Tap Emergency Micro-Workout Fallback */}
+            <button
+              onClick={() => setShowEmergencyModal(true)}
+              className="w-full py-3 px-4 rounded-xl border border-[var(--warning)]/50 bg-[var(--warning)]/10 hover:bg-[var(--warning)]/20 text-[var(--warning)] font-mono text-xs uppercase font-bold tracking-wider flex items-center justify-center gap-2 transition-all"
+            >
+              <Zap size={16} />
+              <span>Scale to 2-Min Micro-Workout</span>
+            </button>
+
+            <p className="text-[10px] text-[var(--text-tertiary)] font-mono m-0 text-center">
+              Atomic Habits: Exhausted or busy? A 2-min micro-set prevents missing twice.
+            </p>
+
             {isRestDay && (
               <p className="text-xs text-[var(--text-secondary)] font-mono mt-4 flex items-center justify-center gap-1">
-                <AlertCircle size={14} /> You can still log a session on a rest day.
+                <AlertCircle size={14} /> You can still log a session or micro-workout on a rest day.
               </p>
             )}
           </div>
         )}
       </div>
+
+      {showEmergencyModal && (
+        <EmergencyWorkoutModal
+          session={session}
+          scheduledWorkoutName={todaySchedule?.workout_name}
+          onClose={() => setShowEmergencyModal(false)}
+          onComplete={() => {
+            setShowEmergencyModal(false);
+            fetchTodayData();
+          }}
+        />
+      )}
     </div>
   );
 }

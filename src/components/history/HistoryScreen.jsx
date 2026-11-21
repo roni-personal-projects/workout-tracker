@@ -287,6 +287,16 @@ export default function HistoryScreen({ session }) {
                     <span className="text-[10px] font-mono text-[var(--accent-primary)] bg-[var(--accent-dim)] px-2 py-0.5 rounded border border-[var(--accent-primary)]/20 uppercase tracking-widest">
                       {s.workout_name || 'Workout'}
                     </span>
+                    {(s.is_micro_session || s.workout_name?.includes('⚡')) && (
+                      <span className="text-[10px] font-mono text-[var(--warning)] bg-[var(--warning)]/15 px-2 py-0.5 rounded border border-[var(--warning)]/30 uppercase tracking-wider font-bold flex items-center gap-1">
+                        ⚡ Micro Session
+                      </span>
+                    )}
+                    {s.friction_reason && (
+                      <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--bg-elevated)] px-2 py-0.5 rounded border border-[var(--bg-border)] uppercase tracking-wider">
+                        Friction: {s.friction_reason}
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap gap-x-6 gap-y-2 mt-2 text-[11px] font-mono uppercase text-[var(--text-secondary)]">
                     <span className="flex items-center gap-1.5 hover:text-[var(--accent-primary)] transition-colors">
