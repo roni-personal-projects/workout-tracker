@@ -35,7 +35,7 @@ export default function TodayScreen({ session }) {
       // Fetch template exercises
       const { data: templateExs } = await supabase
         .from('workout_day_exercises')
-        .select('target_sets, target_weight, target_min_reps, target_max_reps, exercises(*)')
+        .select('target_sets, target_weight, exercises(*)')
         .eq('workout_day_id', scheduleData.id)
         .order('order_index');
       setTemplateExercises(templateExs?.map(te => ({

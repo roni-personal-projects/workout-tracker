@@ -189,7 +189,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
 
       const { data: sets } = await supabase
         .from('session_sets')
-        .select('*, exercises(tracking_type, min_reps, max_reps)')
+        .select('*, exercises(tracking_type)')
         .eq('session_id', existingSessionId)
         .order('created_at');
       const { data: cardio } = await supabase.from('cardio_logs').select('*').eq('session_id', existingSessionId).order('created_at');
@@ -396,8 +396,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
         user_id: session.user.id,
         session_date: sessionDate,
         workout_name: customWorkoutName,
-        notes: notes,
-        is_micro_session: isMicroSession
+        notes: notes
       };
       
       if (!currentSessionId) {
@@ -407,23 +406,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           .select()
           .single();
         
-        if (error) {
-          // If is_micro_session column missing, retry without it
-          const { data: fbData, error: fbErr } = await supabase
-            .from('sessions')
-            .insert([{
-              user_id: session.user.id,
-              session_date: sessionDate,
-              workout_name: customWorkoutName,
-              notes: notes
-            }])
-            .select()
-            .single();
-          if (fbErr) throw fbErr;
-          currentSessionId = fbData.id;
-        } else {
-          currentSessionId = data.id;
-        }
+        if (error) throw error;
+        currentSessionId = data.id;
         setSessionId(currentSessionId);
       } else {
         // Update session
@@ -432,13 +416,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
           .update(sessionPayload)
           .eq('id', currentSessionId);
         
-        if (upErr) {
-          await supabase.from('sessions').update({ 
-            notes, 
-            session_date: sessionDate, 
-            workout_name: customWorkoutName 
-          }).eq('id', currentSessionId);
-        }
+        if (upErr) throw upErr;
       }
       
       // Delete old sets and cardio to prevent duplicates

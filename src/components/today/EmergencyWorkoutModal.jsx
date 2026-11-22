@@ -81,13 +81,11 @@ export default function EmergencyWorkoutModal({ session, scheduledWorkoutName, o
     const todayDate = new Date().toISOString().split('T')[0];
 
     try {
-      // 1. Insert session with is_micro_session = true
       const sessionPayload = {
         user_id: session.user.id,
         session_date: todayDate,
         workout_name: `⚡ Micro: ${selectedProtocol.title}`,
-        notes: `Emergency Micro-Workout completed (${selectedProtocol.title}). Never miss twice — streak and athletic identity preserved.`,
-        is_micro_session: true
+        notes: `Emergency Micro-Workout completed (${selectedProtocol.title}). Never miss twice — streak and athletic identity preserved.`
       };
 
       const { data: newSession, error: sErr } = await supabase
@@ -96,24 +94,8 @@ export default function EmergencyWorkoutModal({ session, scheduledWorkoutName, o
         .select()
         .single();
 
-      if (sErr) {
-        // Fallback without is_micro_session if column not yet added
-        console.warn('Session insert fallback:', sErr.message);
-        const { data: fallbackSession, error: fbErr } = await supabase
-          .from('sessions')
-          .insert([{
-            user_id: session.user.id,
-            session_date: todayDate,
-            workout_name: `⚡ Micro: ${selectedProtocol.title}`,
-            notes: `Emergency Micro-Workout completed (${selectedProtocol.title}). [is_micro_session: true]`
-          }])
-          .select()
-          .single();
-        if (fbErr) throw fbErr;
-        await insertSets(fallbackSession.id);
-      } else {
-        await insertSets(newSession.id);
-      }
+      if (sErr) throw sErr;
+      await insertSets(newSession.id);
 
       onComplete();
     } catch (err) {
@@ -150,8 +132,7 @@ export default function EmergencyWorkoutModal({ session, scheduledWorkoutName, o
         user_id: session.user.id,
         session_date: todayDate,
         workout_name: `Skipped: ${scheduledWorkoutName || 'Scheduled Session'}`,
-        notes: `Skipped session logged via Friction Diagnostics: ${selectedFriction}`,
-        friction_reason: selectedFriction
+        notes: `Skipped session logged via Friction Diagnostics: Friction: ${selectedFriction}`
       }]);
 
       setFrictionSaved(true);
@@ -160,7 +141,6 @@ export default function EmergencyWorkoutModal({ session, scheduledWorkoutName, o
       }, 1000);
     } catch (err) {
       console.error('Error saving friction tag:', err);
-      // Fallback
       setFrictionSaved(true);
       setTimeout(onComplete, 1000);
     } finally {

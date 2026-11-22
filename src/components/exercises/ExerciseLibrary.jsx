@@ -49,29 +49,14 @@ export default function ExerciseLibrary({ session }) {
       name: formData.name.trim(),
       muscle_group: formData.muscle_group,
       exercise_type: formData.exercise_type,
-      tracking_type: formData.tracking_type,
-      min_reps: parseInt(formData.min_reps) || 8,
-      max_reps: parseInt(formData.max_reps) || 12
+      tracking_type: formData.tracking_type
     };
 
     try {
       if (editingId) {
-        const { error } = await supabase.from('exercises').update(payload).eq('id', editingId);
-        if (error) {
-          // Fallback if min_reps/max_reps columns don't exist yet
-          const fallback = { ...payload };
-          delete fallback.min_reps;
-          delete fallback.max_reps;
-          await supabase.from('exercises').update(fallback).eq('id', editingId);
-        }
+        await supabase.from('exercises').update(payload).eq('id', editingId);
       } else {
-        const { error } = await supabase.from('exercises').insert([payload]);
-        if (error) {
-          const fallback = { ...payload };
-          delete fallback.min_reps;
-          delete fallback.max_reps;
-          await supabase.from('exercises').insert([fallback]);
-        }
+        await supabase.from('exercises').insert([payload]);
       }
     } catch (err) {
       console.error('Save exercise error:', err);

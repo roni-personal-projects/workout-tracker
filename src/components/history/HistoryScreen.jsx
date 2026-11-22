@@ -33,8 +33,7 @@ export default function HistoryScreen({ session }) {
             reps,
             weight,
             weight_unit,
-            rpe,
-            pr_notes
+            rpe
           ),
           cardio_logs (
             id,
@@ -48,7 +47,41 @@ export default function HistoryScreen({ session }) {
         .eq('user_id', session.user.id)
         .order('session_date', { ascending: false });
 
-      if (data) setSessions(data);
+      if (!error && data) {
+        setSessions(data);
+      } else {
+        console.warn('Nested query failed, using two-step fallback:', error?.message);
+        // Robust fallback: Fetch sessions first, then fetch sets
+        const { data: baseSessions } = await supabase
+          .from('sessions')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .order('session_date', { ascending: false });
+
+        if (baseSessions && baseSessions.length > 0) {
+          const sessionIds = baseSessions.map(s => s.id);
+          const { data: allSets } = await supabase
+            .from('session_sets')
+            .select('id, session_id, exercise_id, exercise_name, set_number, reps, weight, weight_unit, rpe')
+            .in('session_id', sessionIds)
+            .order('created_at', { ascending: true });
+
+          const { data: allCardio } = await supabase
+            .from('cardio_logs')
+            .select('*')
+            .in('session_id', sessionIds);
+
+          const combined = baseSessions.map(s => ({
+            ...s,
+            session_sets: allSets?.filter(st => st.session_id === s.id) || [],
+            cardio_logs: allCardio?.filter(c => c.session_id === s.id) || []
+          }));
+
+          setSessions(combined);
+        } else {
+          setSessions([]);
+        }
+      }
     } catch (err) {
       console.error('Fetch error:', err);
     } finally {
