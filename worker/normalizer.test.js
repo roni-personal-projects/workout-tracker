@@ -109,3 +109,50 @@ test('handles alternate macro field aliases, kJ energy, and missing IDs', () => 
   assert.equal(res.activeKcalRows[0].active_kcal, 380.4);
   assert.equal(res.totalKcalRows.length, 0);
 });
+
+test('parses live HC Webhook MyFitnessPal *_grams payload accurately', () => {
+  const payload = {
+    nutrition: [
+      {
+        calories: 490.4700012207031,
+        end_time: '2026-12-23T22:00:00+05:30',
+        metadata: {
+          id: 'e38e7dc1-704f-4cf0-a1d3-4c06c1949d15',
+          data_origin: 'com.myfitnesspal.android',
+          recording_method: 'manual_entry',
+        },
+        fat_grams: 17.33169937133789,
+        meal_type: 'breakfast',
+        start_time: '2026-12-23T10:00:00+05:30',
+        carbs_grams: 70.55709838867188,
+        sugar_grams: 23.23539924621582,
+        protein_grams: 22.14189910888672,
+        dietary_fiber_grams: 6.5,
+      },
+    ],
+    weight: [
+      {
+        metadata: { id: 'w-live-1' },
+        time: '2026-12-23T07:30:00+05:30',
+        weight_kilograms: 63.2,
+      },
+    ],
+  };
+
+  const res = normalizeHealthPayload(payload, USER_ID, 'Asia/Kolkata');
+  assert.equal(res.nutritionRows.length, 1);
+  const row = res.nutritionRows[0];
+  assert.equal(row.external_id, 'hc_nut_e38e7dc1-704f-4cf0-a1d3-4c06c1949d15');
+  assert.equal(row.log_date, '2026-12-23');
+  assert.equal(row.meal_type, 'breakfast');
+  assert.equal(row.name, 'MFP Meal Total');
+  assert.equal(row.calories, 490.47);
+  assert.equal(row.protein_g, 22.14);
+  assert.equal(row.carbs_g, 70.56);
+  assert.equal(row.fat_g, 17.33);
+  assert.equal(row.fiber_g, 6.5);
+  assert.equal(row.sugar_g, 23.24);
+
+  assert.equal(res.weightRows.length, 1);
+  assert.equal(res.weightRows[0].weight_kg, 63.2);
+});

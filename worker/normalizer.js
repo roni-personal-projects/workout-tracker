@@ -43,8 +43,10 @@ function round2(n) {
 function normalizeEnergyKcal(rec) {
   let raw =
     toFiniteNumber(rec.total_calories_kcal) ??
+    toFiniteNumber(rec.total_calories?.kcal) ??
     toFiniteNumber(rec.calories_kcal) ??
     toFiniteNumber(rec.kcal) ??
+    toFiniteNumber(rec.energy_kilocalories) ??
     toFiniteNumber(rec.energy?.inKilocalories) ??
     toFiniteNumber(rec.energy) ??
     toFiniteNumber(rec.calories);
@@ -77,8 +79,12 @@ function normalizeMealType(raw) {
 function normalizeWeightKg(rec) {
   let raw =
     toFiniteNumber(rec.weight_kg) ??
+    toFiniteNumber(rec.weight_kilograms) ??
+    toFiniteNumber(rec.kilograms) ??
     toFiniteNumber(rec.kg) ??
     toFiniteNumber(rec.weight?.inKilograms) ??
+    toFiniteNumber(rec.weight?.kilograms) ??
+    toFiniteNumber(rec.weight?.kg) ??
     toFiniteNumber(rec.weight);
 
   if (raw === null) return null;
@@ -107,25 +113,49 @@ export function normalizeNutritionRecords(records, userId, timeZone = 'Asia/Kolk
 
     const mealType = normalizeMealType(rec.meal_type ?? rec.mealType);
     const calories = normalizeEnergyKcal(rec);
-    const protein_g = normalizeGrams(rec.protein_g ?? rec.protein?.inGrams ?? rec.protein, rec.protein_unit);
+    const protein_g = normalizeGrams(
+      rec.protein_grams ?? rec.protein_g ?? rec.protein?.grams ?? rec.protein?.inGrams ?? rec.protein,
+      rec.protein_unit
+    );
     const carbs_g = normalizeGrams(
-      rec.carbohydrates_g ??
+      rec.carbs_grams ??
+        rec.carbohydrates_grams ??
+        rec.total_carbohydrate_grams ??
+        rec.carbohydrates_g ??
         rec.total_carbohydrate ??
         rec.total_carbohydrates ??
         rec.total_carbohydrate_g ??
+        rec.carbohydrates?.grams ??
+        rec.total_carbohydrate?.inGrams ??
         rec.carbs_g ??
         rec.carbs,
       rec.carbohydrates_unit || rec.total_carbohydrate_unit || rec.carbs_unit
     );
     const fat_g = normalizeGrams(
-      rec.fat_g ?? rec.total_fat ?? rec.total_fat_g ?? rec.fat,
+      rec.fat_grams ??
+        rec.total_fat_grams ??
+        rec.fat_g ??
+        rec.total_fat ??
+        rec.total_fat_g ??
+        rec.fat?.grams ??
+        rec.total_fat?.inGrams ??
+        rec.fat,
       rec.fat_unit || rec.total_fat_unit
     );
     const fiber_g = normalizeGrams(
-      rec.dietary_fiber_g ?? rec.dietary_fiber ?? rec.fiber_g ?? rec.fiber,
+      rec.dietary_fiber_grams ??
+        rec.fiber_grams ??
+        rec.dietary_fiber_g ??
+        rec.dietary_fiber?.inGrams ??
+        rec.dietary_fiber ??
+        rec.fiber_g ??
+        rec.fiber,
       rec.dietary_fiber_unit || rec.fiber_unit
     );
-    const sugar_g = normalizeGrams(rec.sugar_g ?? rec.sugar, rec.sugar_unit);
+    const sugar_g = normalizeGrams(
+      rec.sugar_grams ?? rec.sugar_g ?? rec.sugar?.grams ?? rec.sugar?.inGrams ?? rec.sugar,
+      rec.sugar_unit
+    );
 
     // Skip empty zero-macro records
     if (calories === 0 && protein_g === 0 && carbs_g === 0 && fat_g === 0) continue;
@@ -135,12 +165,16 @@ export function normalizeNutritionRecords(records, userId, timeZone = 'Asia/Kolk
       ? `hc_nut_${rawId}`
       : `hc_nut_${recordedAt || logDate}_${mealType}_${Math.round(calories)}_${Math.round(protein_g)}`;
 
+    const isMfpOrigin = String(rec.metadata?.data_origin || '').includes('myfitnesspal');
+    const resolvedName =
+      rec.name || rec.meal_name || rec.food_display_name || (isMfpOrigin ? 'MFP Meal Total' : 'HC Meal Total');
+
     byExternalId.set(externalId, {
       user_id: userId,
       log_date: logDate,
       external_id: externalId,
       meal_type: mealType,
-      name: rec.name || rec.meal_name || null,
+      name: resolvedName,
       calories,
       protein_g,
       carbs_g,
