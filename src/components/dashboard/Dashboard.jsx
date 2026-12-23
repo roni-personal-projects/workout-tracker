@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Flame } from 'lucide-react';
 import VolumeChart from './VolumeChart';
 import PRTracker from './PRTracker';
 import HeatmapChart from './HeatmapChart';
@@ -33,6 +35,12 @@ export default function Dashboard({ session }) {
         </div>
         
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 w-full md:w-auto">
+          <Link
+            to="/nutrition"
+            className="iron-button-ghost flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider whitespace-nowrap"
+          >
+            <Flame size={14} className="text-[var(--accent-primary)]" /> Nutrition & Bulk
+          </Link>
           <div className="flex items-center gap-2">
             <span className="text-[10px] font-mono text-[var(--text-secondary)] uppercase">Range:</span>
             <select 

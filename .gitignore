@@ -13,6 +13,9 @@ dist-ssr
 *.local
 .env
 .env.*
+.dev.vars
+worker/node_modules
+worker/.wrangler
 
 # Editor directories and files
 .vscode/*
