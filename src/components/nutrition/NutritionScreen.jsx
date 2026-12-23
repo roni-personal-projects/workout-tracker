@@ -46,6 +46,15 @@ const PACE_BADGE_STYLES = {
   'LOG WEIGHT': 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--bg-border)]',
 };
 
+const SOURCE_LABELS = {
+  health_connect: 'MFP / HC',
+  telegram_voice: 'TG Voice',
+  telegram_photo: 'TG Photo',
+  telegram_text: 'TG Text',
+  telegram_template: 'Template',
+  manual: 'Manual',
+};
+
 function isMissingTableError(error) {
   if (!error) return false;
   return (
@@ -56,7 +65,7 @@ function isMissingTableError(error) {
 }
 
 async function fetchNutritionBundle(userId) {
-  const [goalsRes, nutRes, wtRes, actRes, sessRes] = await Promise.all([
+  const [goalsRes, nutRes, wtRes, actRes, sessRes, tplRes] = await Promise.all([
     supabase.from('bulk_goals').select('*').eq('user_id', userId).maybeSingle(),
     supabase
       .from('nutrition_logs')
@@ -83,6 +92,11 @@ async function fetchNutritionBundle(userId) {
       .eq('user_id', userId)
       .order('session_date', { ascending: false })
       .limit(365),
+    supabase
+      .from('meal_templates')
+      .select('id, name, aliases, meal_type, calories, protein_g, carbs_g, fat_g')
+      .eq('user_id', userId)
+      .order('name', { ascending: true }),
   ]);
 
   const firstMissing = [goalsRes.error, nutRes.error, wtRes.error, actRes.error].find(isMissingTableError);
@@ -97,6 +111,7 @@ async function fetchNutritionBundle(userId) {
     weightLogs: wtRes.data || [],
     activityLogs: actRes.data || [],
     sessions: sessRes.data || [],
+    mealTemplates: tplRes.error ? [] : tplRes.data || [],
   };
 }
 
@@ -163,6 +178,7 @@ export default function NutritionScreen({ session }) {
   const [weightLogs, setWeightLogs] = useState([]);
   const [activityLogs, setActivityLogs] = useState([]);
   const [sessions, setSessions] = useState([]);
+  const [mealTemplates, setMealTemplates] = useState([]);
 
   const [ledgerTab, setLedgerTab] = useState('meals');
   const [showLogModal, setShowLogModal] = useState(false);
@@ -199,6 +215,7 @@ export default function NutritionScreen({ session }) {
     setWeightLogs(bundle.weightLogs);
     setActivityLogs(bundle.activityLogs);
     setSessions(bundle.sessions);
+    setMealTemplates(bundle.mealTemplates || []);
   }, []);
 
   const fetchData = useCallback(async () => {
@@ -811,6 +828,16 @@ export default function NutritionScreen({ session }) {
                 >
                   Weigh-Ins ({weightLogs.length})
                 </button>
+                <button
+                  onClick={() => setLedgerTab('templates')}
+                  className={`px-3 py-1 rounded text-xs font-mono uppercase font-bold ${
+                    ledgerTab === 'templates'
+                      ? 'bg-[var(--accent-primary)] text-white'
+                      : 'text-[var(--text-secondary)] hover:text-white'
+                  }`}
+                >
+                  Templates ({mealTemplates.length})
+                </button>
               </div>
             </div>
 
@@ -842,7 +869,9 @@ export default function NutritionScreen({ session }) {
                             >
                               {m.meal_type}
                             </span>
-                            <span className="text-white">{m.name || 'Entry'}</span>
+                            <span className="text-white">
+                              {m.name || (m.source === 'health_connect' ? 'MFP Meal Total' : 'Meal')}
+                            </span>
                           </td>
                           <td className="py-2.5 pr-3 text-right font-bold text-white">{Math.round(m.calories)}</td>
                           <td className="py-2.5 pr-3 text-right text-[var(--text-secondary)] whitespace-nowrap">
@@ -850,14 +879,64 @@ export default function NutritionScreen({ session }) {
                             <span className="text-[var(--warning)]">{Math.round(m.carbs_g)}</span> /{' '}
                             <span className="text-[var(--success)]">{Math.round(m.fat_g)}</span>
                           </td>
-                          <td className="py-2.5 pr-3 text-[10px] uppercase text-[var(--text-tertiary)]">
-                            {m.source === 'health_connect' ? 'MFP / HC' : 'Manual'}
+                          <td className="py-2.5 pr-3 text-[10px] uppercase text-[var(--text-tertiary)] whitespace-nowrap">
+                            {SOURCE_LABELS[m.source] || 'Manual'}
                           </td>
                           <td className="py-2.5 text-right">
                             <button
                               onClick={() => handleDeleteEntry('nutrition_logs', m.id)}
                               className="text-[var(--text-tertiary)] hover:text-[var(--accent-primary)] p-1"
                               title="Delete entry"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : ledgerTab === 'templates' ? (
+              mealTemplates.length === 0 ? (
+                <p className="font-mono text-xs text-[var(--text-secondary)] m-0">
+                  No saved templates yet. In Telegram, send &quot;save recipe HP smoothie: 650 kcal, 45g P, 70g C, 18g F&quot; or a screenshot of your MFP recipe with caption &quot;save as HP smoothie&quot;.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left font-mono text-xs">
+                    <thead>
+                      <tr className="text-[10px] uppercase text-[var(--text-tertiary)] border-b border-[var(--bg-border)]">
+                        <th className="py-2 pr-3">Name</th>
+                        <th className="py-2 pr-3 text-right">Kcal</th>
+                        <th className="py-2 pr-3 text-right">P / C / F</th>
+                        <th className="py-2 text-right"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mealTemplates.map((t) => (
+                        <tr key={t.id} className="border-b border-neutral-800 hover:bg-[var(--bg-elevated)]">
+                          <td className="py-2.5 pr-3">
+                            <span
+                              className={`text-[9px] uppercase px-1.5 py-0.5 rounded border mr-2 ${
+                                MEAL_BADGE_STYLES[t.meal_type] || MEAL_BADGE_STYLES.unknown
+                              }`}
+                            >
+                              {t.meal_type}
+                            </span>
+                            <span className="text-white font-bold">{t.name}</span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-right font-bold text-white">{Math.round(t.calories)}</td>
+                          <td className="py-2.5 pr-3 text-right text-[var(--text-secondary)] whitespace-nowrap">
+                            <span className="text-[var(--info)]">{Math.round(t.protein_g)}</span> /{' '}
+                            <span className="text-[var(--warning)]">{Math.round(t.carbs_g)}</span> /{' '}
+                            <span className="text-[var(--success)]">{Math.round(t.fat_g)}</span>
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              onClick={() => handleDeleteEntry('meal_templates', t.id)}
+                              className="text-[var(--text-tertiary)] hover:text-[var(--accent-primary)] p-1"
+                              title="Delete template"
                             >
                               <Trash2 size={13} />
                             </button>
@@ -887,7 +966,7 @@ export default function NutritionScreen({ session }) {
                         <td className="py-2.5 pr-3 text-[var(--text-secondary)]">{w.log_date}</td>
                         <td className="py-2.5 pr-3 text-right font-bold text-white">{Number(w.weight_kg).toFixed(2)}</td>
                         <td className="py-2.5 pr-3 text-[10px] uppercase text-[var(--text-tertiary)]">
-                          {w.source === 'health_connect' ? 'MFP / HC' : 'Manual'}
+                          {SOURCE_LABELS[w.source] || 'Manual'}
                         </td>
                         <td className="py-2.5 text-right">
                           <button

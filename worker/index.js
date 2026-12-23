@@ -1,4 +1,5 @@
 import { normalizeHealthPayload } from './normalizer.js';
+import { processTelegramUpdate } from './telegram.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB payload guard
 
@@ -9,23 +10,23 @@ function jsonResponse(body, status = 200) {
   });
 }
 
+async function constantTimeEqual(provided, expected) {
+  if (!provided || !expected) return false;
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
+    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(hashA, hashB);
+}
+
 async function verifySecret(request, expectedSecret) {
-  if (!expectedSecret) return false;
   const authHeader = request.headers.get('authorization') || '';
   const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
     ? authHeader.slice(7).trim()
     : '';
   const altHeader = (request.headers.get('x-webhook-secret') || '').trim();
-  const provided = bearerToken || altHeader;
-  if (!provided) return false;
-
-  const encoder = new TextEncoder();
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
-    crypto.subtle.digest('SHA-256', encoder.encode(expectedSecret)),
-  ]);
-
-  return crypto.subtle.timingSafeEqual(hashA, hashB);
+  return constantTimeEqual(bearerToken || altHeader, expectedSecret);
 }
 
 async function upsertSupabase(env, table, rows, onConflict) {
@@ -54,11 +55,38 @@ async function upsertSupabase(env, table, rows, onConflict) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/health') {
       return jsonResponse({ ok: true, service: 'ironlog-health-ingest' });
+    }
+
+    if (url.pathname === '/ingest/telegram') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ ok: false, error: 'Method not allowed' }, 405);
+      }
+      if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY || !env.TARGET_USER_ID || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+        return jsonResponse({ ok: false, error: 'Telegram secrets not configured' }, 500);
+      }
+      const tgSecret = (request.headers.get('x-telegram-bot-api-secret-token') || '').trim();
+      const authorized = await constantTimeEqual(tgSecret, env.TELEGRAM_WEBHOOK_SECRET);
+      if (!authorized) {
+        return jsonResponse({ ok: false, error: 'Unauthorized' }, 401);
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
+      }
+      const timeZone = env.TIMEZONE || 'Asia/Kolkata';
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(processTelegramUpdate(env, update, timeZone));
+      } else {
+        await processTelegramUpdate(env, update, timeZone);
+      }
+      return jsonResponse({ ok: true });
     }
 
     if (url.pathname !== '/ingest/health') {
