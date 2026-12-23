@@ -212,7 +212,7 @@ async function fetchDayTotals(env, logDate) {
 }
 
 async function callGemini(env, systemPrompt, parts) {
-  const model = env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = env.GEMINI_MODEL || 'gemini-2.5-flash';
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const res = await fetch(url, {
     method: 'POST',
