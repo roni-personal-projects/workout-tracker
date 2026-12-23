@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildGeminiSystemPrompt,
   defaultMealTypeByHour,
+  getGeminiModelChain,
   parseGeminiResponse,
   uint8ToBase64,
 } from './telegram.js';
@@ -54,4 +55,16 @@ test('parseGeminiResponse handles fenced JSON and validates defaults', () => {
   assert.equal(parsed.calories, 790.46);
   assert.equal(parsed.protein_g, 57.2);
   assert.deepEqual(parsed.used_templates, ['HP Smoothie']);
+});
+
+test('getGeminiModelChain deduplicates primary and falls back on spikes', () => {
+  const chain = getGeminiModelChain({ GEMINI_MODEL: 'gemini-2.5-flash' });
+  assert.equal(chain[0], 'gemini-2.5-flash');
+  assert.ok(chain.includes('gemini-2.5-flash-lite'));
+  assert.equal(new Set(chain).size, chain.length);
+  const custom = getGeminiModelChain({
+    GEMINI_MODEL: 'gemini-flash-latest',
+    GEMINI_FALLBACK_MODELS: 'gemini-2.5-flash-lite, gemini-flash-latest',
+  });
+  assert.deepEqual(custom, ['gemini-flash-latest', 'gemini-2.5-flash-lite']);
 });

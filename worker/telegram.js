@@ -211,35 +211,66 @@ async function fetchDayTotals(env, logDate) {
   };
 }
 
-async function callGemini(env, systemPrompt, parts) {
-  const model = env.GEMINI_MODEL || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': env.GEMINI_API_KEY,
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: GEMINI_RESPONSE_SCHEMA,
-      },
-    }),
-  });
+const DEFAULT_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-3-flash-preview',
+];
 
-  if (!res.ok) {
+export function getGeminiModelChain(env) {
+  const primary = env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const extras = env.GEMINI_FALLBACK_MODELS
+    ? String(env.GEMINI_FALLBACK_MODELS)
+        .split(',')
+        .map((m) => m.trim())
+        .filter(Boolean)
+    : DEFAULT_FALLBACK_MODELS;
+  return Array.from(new Set([primary, ...extras]));
+}
+
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+
+async function callGemini(env, systemPrompt, parts) {
+  const models = getGeminiModelChain(env);
+  let lastError = 'Gemini request failed.';
+
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: GEMINI_RESPONSE_SCHEMA,
+        },
+      }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text) return text;
+      lastError = `Gemini (${model}) returned empty response.`;
+      continue;
+    }
+
     const errText = await res.text().catch(() => '');
-    throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 260)}`);
+    lastError = `Gemini API error (${model} ${res.status}): ${errText.slice(0, 200)}`;
+    if (!RETRYABLE_STATUS.has(res.status)) {
+      throw new Error(lastError);
+    }
+    console.warn(`Retrying with next model after: ${lastError}`);
   }
 
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Gemini returned empty response.');
-  return text;
+  throw new Error(lastError);
 }
 
 function formatMealConfirmation(parsed, dayTotals, goals, sourceLabel) {
