@@ -64,11 +64,32 @@ test('parseGeminiResponse handles fenced JSON and validates defaults', () => {
   assert.deepEqual(parsed.used_templates, ['HP Smoothie']);
 });
 
+test('resolveMealMacros falls back to top-level macros when item rows are all zero', async () => {
+  const { resolveMealMacros } = await import('./telegram.js');
+  const resolved = resolveMealMacros(
+    {
+      calories: 880,
+      protein_g: 20,
+      carbs_g: 165,
+      fat_g: 14,
+      fiber_g: 12,
+      sugar_g: 2,
+      template_refs: [],
+      items: [{ name: 'Rice', calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0, fiber_g: 0, sugar_g: 0 }],
+    },
+    []
+  );
+  assert.equal(resolved.calories, 880);
+  assert.equal(resolved.protein_g, 20);
+  assert.equal(resolved.carbs_g, 165);
+  assert.equal(resolved.fat_g, 14);
+});
+
 test('getGeminiModelChain deduplicates primary and uses latest Gemini 3.x models', () => {
-  const chain = getGeminiModelChain({ GEMINI_MODEL: 'gemini-3.5-flash-lite' });
-  assert.equal(chain[0], 'gemini-3.5-flash-lite');
-  assert.ok(chain.includes('gemini-3.1-flash-lite'));
-  assert.ok(chain.includes('gemini-flash-latest'));
+  const chain = getGeminiModelChain({ GEMINI_MODEL: 'gemini-3.1-flash-lite' });
+  assert.equal(chain[0], 'gemini-3.1-flash-lite');
+  assert.ok(chain.includes('gemini-3-flash-preview'));
+  assert.ok(chain.includes('gemini-3.5-flash-lite'));
   assert.ok(!chain.includes('gemini-2.5-flash'));
   assert.equal(new Set(chain).size, chain.length);
   const custom = getGeminiModelChain({

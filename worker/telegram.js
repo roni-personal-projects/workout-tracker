@@ -132,9 +132,9 @@ export function resolveMealMacros(parsed, templates = []) {
       fiber_g += round2(item.fiber_g);
       sugar_g += round2(item.sugar_g);
     }
-    // If Gemini populated legacy used_templates without template_refs and zeroed items, fall back to top-level.
-    const hasResolved = usedTemplates.length > 0 || extraItems.length > 0;
-    if (!hasResolved && unmatchedTemplates.length === 0 && invalidMultipliers.length === 0) {
+    // If resolved items/templates produced zero macros, fall back to top-level estimates.
+    const hasPositiveTotal = calories > 0 || protein_g > 0 || carbs_g > 0 || fat_g > 0;
+    if (!hasPositiveTotal && unmatchedTemplates.length === 0 && invalidMultipliers.length === 0) {
       calories = parsed.calories;
       protein_g = parsed.protein_g;
       carbs_g = parsed.carbs_g;
@@ -335,14 +335,14 @@ export function buildGeminiSystemPrompt(templates, todayDate, localHour) {
     templateLines,
     '',
     'Rules:',
-    '1. intent="save_template": Use when the user explicitly asks to save/update/remember a meal/recipe (e.g. "save recipe HP smoothie...", or a MyFitnessPal recipe screenshot with caption "save as HP smoothie"). Extract exact macros into top-level fields and clean name + useful short aliases.',
-    '2. intent="log_weight": Use when the user reports bodyweight (e.g. "weight 62.8", "aaj 63 kg tha"). Return weight_kg in kg (convert lbs if spoken).',
+    '1. intent="save_template": Use when the user explicitly asks to save/update/remember a meal/recipe (e.g. "save recipe HP smoothie...", or a MyFitnessPal recipe screenshot with caption "save as HP smoothie"). Extract exact macros into top-level fields and clean name + useful short aliases. Set items=[] and template_refs=[].',
+    '2. intent="log_weight": Use when the user reports bodyweight (e.g. "weight 62.8", "aaj 63 kg tha"). Return weight_kg in kg (convert lbs if spoken). Set items=[], template_refs=[], and meal macros=0.',
     '3. intent="log_meal": Use when the user reports food eaten or sends a food/nutrition-label photo.',
     '   - If ANY saved template is referenced (even shorthand, fuzzy pronunciation, or with a multiplier like "2x HP smoothie" or "half HP smoothie"), put its exact { id, name, multiplier } in `template_refs` (and template name in `used_templates`). Do NOT do template math yourself and do NOT repeat matched templates inside `items[]`.',
-    '   - Put ONLY un-templated foods in `items[]` with realistic Indian portion estimates (est_grams + macros). The server computes the final meal total in code from `template_refs` + `items[]`.',
-    '   - Write a clean, concise meal title in `name` (e.g. "2x HP Smoothie + 2 Boiled Eggs" or "100g Paneer, 3 Roti, Dal").',
+    '   - Put EVERY un-templated food in `items[]` with realistic Indian nutrition estimates (est_grams, calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g — NEVER leave calories/carbs/fat at 0 for real food). Also sum un-templated foods into top-level calories/protein_g/carbs_g/fat_g/fiber_g/sugar_g as a backup (the server recomputes final totals in code when template_refs or items[] are present).',
+    '   - Write a clean, concise FOOD title in `name` — NEVER generic meal labels like "Dinner" or "Lunch" (e.g. "2x HP Smoothie + 2 Boiled Eggs" or "500g Cooked Rice + 200g Dal Makhani").',
     '   - Set `confidence`: "high" (exact templates/labels/weighed grams), "medium" (named dishes with typical portion estimates), or "low" (vague description, blurry photo, or unclear quantities). List brief `assumptions` (e.g. "assumed 1 tbsp ghee").',
-    '4. intent="unknown": Only if the message has nothing to do with food, recipes, or bodyweight.',
+    '4. intent="unknown": Only if the message has nothing to do with food, recipes, or bodyweight. Set items=[], template_refs=[], and meal macros=0.',
     '5. Always fill `transcript` with a concise summary of what you heard/read (verbatim for voice). Use YYYY-MM-DD for `log_date` (default today unless user explicitly says "yesterday"/"kal" etc.).',
   ].join('\n');
 }
@@ -396,7 +396,7 @@ export const GEMINI_RESPONSE_SCHEMA = {
           fiber_g: { type: 'NUMBER' },
           sugar_g: { type: 'NUMBER' },
         },
-        required: ['name', 'calories', 'protein_g', 'carbs_g', 'fat_g'],
+        required: ['name', 'est_grams', 'calories', 'protein_g', 'carbs_g', 'fat_g', 'fiber_g', 'sugar_g'],
       },
     },
     confidence: {
@@ -406,7 +406,22 @@ export const GEMINI_RESPONSE_SCHEMA = {
     assumptions: { type: 'ARRAY', items: { type: 'STRING' } },
     reply_note: { type: 'STRING' },
   },
-  required: ['intent', 'transcript'],
+  required: [
+    'intent',
+    'transcript',
+    'name',
+    'meal_type',
+    'log_date',
+    'calories',
+    'protein_g',
+    'carbs_g',
+    'fat_g',
+    'fiber_g',
+    'sugar_g',
+    'template_refs',
+    'items',
+    'confidence',
+  ],
 };
 
 export function parseGeminiResponse(rawText, fallbackDate, fallbackHour) {
@@ -552,16 +567,16 @@ async function fetchDayTotals(env, logDate) {
 }
 
 const DEFAULT_FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
   'gemini-3.8-flash',
 ];
 
 export function getGeminiModelChain(env) {
-  const primary = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const primary = env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
   const extras = env.GEMINI_FALLBACK_MODELS
     ? String(env.GEMINI_FALLBACK_MODELS)
         .split(',')
