@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from '../../supabaseClient';
-import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight, ChevronUp, ChevronDown, Zap, Flame, Trophy, Sparkles, Copy, Check } from 'lucide-react';
+import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight, ChevronUp, ChevronDown, GripVertical, Zap, Flame, Trophy, Sparkles, Copy, Check } from 'lucide-react';
 import SetRow from './SetRow';
 import CardioBlock from './CardioBlock';
 import ExerciseSelector from './ExerciseSelector';
@@ -31,6 +31,10 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
   // Cookie Jar Modal State
   const [cookieJarOpen, setCookieJarOpen] = useState(false);
   const [cookieJarExercise, setCookieJarExercise] = useState({ id: null, name: '' });
+
+  // Drag-and-drop reorder state
+  const [dragState, setDragState] = useState(null); // { from, over } | null
+  const scrollContainerRef = useRef(null);
 
   useEffect(() => {
     loadSessionData();
@@ -266,14 +270,43 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     setSessionExercises(newExs);
   };
 
-  const moveExercise = (index, direction) => {
+  const reorderExercises = (from, to) => {
     setSessionExercises(prev => {
-      const target = index + direction;
-      if (target < 0 || target >= prev.length) return prev;
+      if (from === to || from < 0 || to < 0 || from >= prev.length || to >= prev.length) return prev;
       const next = [...prev];
-      [next[index], next[target]] = [next[target], next[index]];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
       return next;
     });
+  };
+
+  const moveExercise = (index, direction) => {
+    reorderExercises(index, index + direction);
+  };
+
+  const handleDragStart = (e, index) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragState({ from: index, over: index });
+  };
+
+  const handleDragMove = (e) => {
+    if (!dragState) return;
+    if (e.clientY < 90) scrollContainerRef.current?.scrollBy(0, -14);
+    else if (e.clientY > window.innerHeight - 90) scrollContainerRef.current?.scrollBy(0, 14);
+    const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-reorder-idx]');
+    if (!el) return;
+    const over = Number(el.dataset.reorderIdx);
+    if (!Number.isNaN(over) && over !== dragState.over) {
+      setDragState(prev => (prev ? { ...prev, over } : null));
+    }
+  };
+
+  const handleDragEnd = () => {
+    if (dragState && dragState.from !== dragState.over) {
+      reorderExercises(dragState.from, dragState.over);
+    }
+    setDragState(null);
   };
 
   const createEmptySet = (setNumber) => ({
@@ -497,7 +530,7 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-[var(--bg-base)] overflow-y-auto">
+    <div ref={scrollContainerRef} className="fixed inset-0 z-50 bg-[var(--bg-base)] overflow-y-auto">
       {/* Sticky Top Header */}
       <div className="sticky top-0 z-20 bg-[var(--bg-surface)] border-b border-[var(--bg-border)] px-4 py-3 flex justify-between items-center shadow-lg">
         <button 
@@ -635,30 +668,53 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
               max: ex.target_max_reps
             });
 
+            const isDragging = dragState?.from === exIndex;
+            const isDropTarget = dragState?.over === exIndex && dragState.from !== exIndex;
+            const dropClass = isDropTarget
+              ? dragState.from < exIndex
+                ? 'shadow-[inset_0_-3px_0_var(--accent-primary)]'
+                : 'shadow-[inset_0_3px_0_var(--accent-primary)]'
+              : '';
+
             return (
               <div 
-                key={ex.exercise_id + exIndex} 
-                className="iron-card border-l-4 border-l-[var(--chart-2)] p-0 overflow-hidden shadow-lg"
+                key={ex.exercise_id + exIndex}
+                data-reorder-idx={exIndex}
+                className={`iron-card border-l-4 border-l-[var(--chart-2)] p-0 overflow-hidden shadow-lg transition-opacity ${isDragging ? 'opacity-50 ring-1 ring-[var(--accent-primary)]' : ''} ${dropClass}`}
               >
                 {/* Exercise Header */}
                 <div className="bg-[var(--bg-elevated)] p-3.5 border-b border-[var(--bg-border)] space-y-2">
                   <div className="flex justify-between items-start gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h3 className="font-bold tracking-wide text-base m-0 text-white">
-                          {ex.exercise_name}
-                        </h3>
-                        <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--bg-surface)] px-2 py-0.5 rounded border border-[var(--bg-border)]">
-                          {ex.target_min_reps || 8}–{ex.target_max_reps || 12} reps
-                        </span>
-                      </div>
-                      
-                      {(ex.muscle_group || ex.exercise_type) && (
-                        <div className="flex gap-2 mt-1">
-                          {ex.muscle_group && <span className="text-[10px] font-mono uppercase text-[var(--text-secondary)]">{ex.muscle_group}</span>}
-                          {ex.exercise_type && <span className="text-[10px] font-mono uppercase text-[var(--accent-primary)]">{ex.exercise_type}</span>}
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onPointerDown={(e) => handleDragStart(e, exIndex)}
+                        onPointerMove={handleDragMove}
+                        onPointerUp={handleDragEnd}
+                        onPointerCancel={() => setDragState(null)}
+                        aria-label={`Drag to reorder ${ex.exercise_name}`}
+                        title="Drag to reorder"
+                        className="mt-0.5 p-0.5 text-[var(--text-tertiary)] hover:text-white cursor-grab active:cursor-grabbing touch-none select-none shrink-0"
+                      >
+                        <GripVertical size={18} />
+                      </button>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold tracking-wide text-base m-0 text-white">
+                            {ex.exercise_name}
+                          </h3>
+                          <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--bg-surface)] px-2 py-0.5 rounded border border-[var(--bg-border)]">
+                            {ex.target_min_reps || 8}–{ex.target_max_reps || 12} reps
+                          </span>
                         </div>
-                      )}
+                        
+                        {(ex.muscle_group || ex.exercise_type) && (
+                          <div className="flex gap-2 mt-1">
+                            {ex.muscle_group && <span className="text-[10px] font-mono uppercase text-[var(--text-secondary)]">{ex.muscle_group}</span>}
+                            {ex.exercise_type && <span className="text-[10px] font-mono uppercase text-[var(--accent-primary)]">{ex.exercise_type}</span>}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { X, ChevronUp, ChevronDown } from 'lucide-react';
+import { X, ChevronUp, ChevronDown, GripVertical } from 'lucide-react';
 import ExerciseSelector from '../logger/ExerciseSelector';
 
 const DAYS_OF_WEEK = [
@@ -31,6 +31,7 @@ export default function ScheduleBuilder({ session }) {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
   const [showExerciseModal, setShowExerciseModal] = useState(null); // dayId or null
+  const [dragState, setDragState] = useState(null); // { dayId, from, over } | null
 
   useEffect(() => {
     fetchData();
@@ -95,15 +96,19 @@ export default function ScheduleBuilder({ session }) {
     }));
   };
 
-  const addExerciseToDay = (dayId, exercise) => {
+  const addExercisesToDay = (dayId, exercises) => {
     setSchedule(prev => {
       const currentExs = prev[dayId].exercises || [];
-      if (currentExs.find(e => e.id === exercise.id)) return prev;
+      const existingIds = new Set(currentExs.map(e => e.id));
+      const additions = exercises
+        .filter(ex => !existingIds.has(ex.id))
+        .map(ex => ({ ...ex, target_sets: 3, target_weight: '' }));
+      if (additions.length === 0) return prev;
       return {
         ...prev,
         [dayId]: {
           ...prev[dayId],
-          exercises: [...currentExs, { ...exercise, target_sets: 3, target_weight: '' }]
+          exercises: [...currentExs, ...additions]
         }
       };
     });
@@ -120,12 +125,12 @@ export default function ScheduleBuilder({ session }) {
     }));
   };
 
-  const moveExerciseInDay = (dayId, index, direction) => {
+  const reorderExerciseInDay = (dayId, from, to) => {
     setSchedule(prev => {
       const list = [...(prev[dayId].exercises || [])];
-      const target = index + direction;
-      if (target < 0 || target >= list.length) return prev;
-      [list[index], list[target]] = [list[target], list[index]];
+      if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return prev;
+      const [moved] = list.splice(from, 1);
+      list.splice(to, 0, moved);
       return {
         ...prev,
         [dayId]: {
@@ -134,6 +139,33 @@ export default function ScheduleBuilder({ session }) {
         }
       };
     });
+  };
+
+  const moveExerciseInDay = (dayId, index, direction) => {
+    reorderExerciseInDay(dayId, index, index + direction);
+  };
+
+  const handleDragStart = (e, dayId, index) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragState({ dayId, from: index, over: index });
+  };
+
+  const handleDragMove = (e) => {
+    if (!dragState) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-reorder-idx]');
+    if (!el || el.dataset.reorderGroup !== String(dragState.dayId)) return;
+    const over = Number(el.dataset.reorderIdx);
+    if (!Number.isNaN(over) && over !== dragState.over) {
+      setDragState(prev => (prev ? { ...prev, over } : null));
+    }
+  };
+
+  const handleDragEnd = () => {
+    if (dragState && dragState.from !== dragState.over) {
+      reorderExerciseInDay(dragState.dayId, dragState.from, dragState.over);
+    }
+    setDragState(null);
   };
 
   const handleSave = async () => {
@@ -269,10 +301,38 @@ export default function ScheduleBuilder({ session }) {
                     </label>
                     <div className="space-y-1 mt-1">
                       {dayData?.exercises?.length > 0 ? (
-                        dayData.exercises.map((ex, exIndex) => (
-                          <div key={ex.id} className="flex flex-col bg-[var(--bg-elevated)] p-3 rounded-xl border border-[var(--bg-border)] group/ex transition-all hover:border-[var(--accent-primary)]/30">
-                            <div className="flex justify-between items-center gap-2 mb-2">
-                              <span className="truncate min-w-0 font-bold text-[var(--text-primary)]">{ex.name}</span>
+                        dayData.exercises.map((ex, exIndex) => {
+                          const isDragging = dragState?.dayId === day.id && dragState.from === exIndex;
+                          const isDropTarget = dragState?.dayId === day.id && dragState.over === exIndex && dragState.from !== exIndex;
+                          const dropClass = isDropTarget
+                            ? dragState.from < exIndex
+                              ? 'shadow-[inset_0_-2px_0_var(--accent-primary)]'
+                              : 'shadow-[inset_0_2px_0_var(--accent-primary)]'
+                            : '';
+
+                          return (
+                          <div
+                            key={ex.id}
+                            data-reorder-group={day.id}
+                            data-reorder-idx={exIndex}
+                            className={`flex flex-col bg-[var(--bg-elevated)] p-3 rounded-xl border border-[var(--bg-border)] group/ex transition-all hover:border-[var(--accent-primary)]/30 ${isDragging ? 'opacity-50 ring-1 ring-[var(--accent-primary)]' : ''} ${dropClass}`}
+                          >
+                            <div className="flex justify-between items-center gap-1.5 mb-2">
+                              <div className="flex items-center gap-1 min-w-0">
+                                <button
+                                  type="button"
+                                  onPointerDown={(e) => handleDragStart(e, day.id, exIndex)}
+                                  onPointerMove={handleDragMove}
+                                  onPointerUp={handleDragEnd}
+                                  onPointerCancel={() => setDragState(null)}
+                                  aria-label={`Drag to reorder ${ex.name}`}
+                                  title="Drag to reorder"
+                                  className="p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-grab active:cursor-grabbing touch-none select-none shrink-0"
+                                >
+                                  <GripVertical size={14} />
+                                </button>
+                                <span className="truncate min-w-0 font-bold text-[var(--text-primary)]">{ex.name}</span>
+                              </div>
                               <div className="flex items-center gap-0.5 shrink-0">
                                 <button
                                   type="button"
@@ -357,7 +417,8 @@ export default function ScheduleBuilder({ session }) {
                               </div>
                             </div>
                           </div>
-                        ))
+                          );
+                        })
                       ) : (
                         <div className="text-[10px] text-[var(--text-tertiary)] font-mono italic p-2 border border-dashed border-[var(--bg-border)] rounded text-center">
                           No exercises set
@@ -389,7 +450,9 @@ export default function ScheduleBuilder({ session }) {
       {showExerciseModal !== null && (
         <ExerciseSelector
           session={session}
-          onSelect={(ex) => addExerciseToDay(showExerciseModal, ex)}
+          multiSelect
+          selectedIds={(schedule[showExerciseModal]?.exercises || []).map(e => e.id)}
+          onSelectMultiple={(exs) => addExercisesToDay(showExerciseModal, exs)}
           onClose={() => setShowExerciseModal(null)}
         />
       )}
