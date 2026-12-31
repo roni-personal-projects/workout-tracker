@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { Plus, X, Search } from 'lucide-react';
+import { X, ChevronUp, ChevronDown } from 'lucide-react';
+import ExerciseSelector from '../logger/ExerciseSelector';
 
 const DAYS_OF_WEEK = [
   { id: 1, name: 'Monday' },
@@ -26,7 +27,6 @@ const COLORS = [
 
 export default function ScheduleBuilder({ session }) {
   const [schedule, setSchedule] = useState({});
-  const [allExercises, setAllExercises] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
@@ -38,14 +38,6 @@ export default function ScheduleBuilder({ session }) {
 
   const fetchData = async () => {
     setLoading(true);
-    
-    // Fetch exercises library
-    const { data: exData } = await supabase
-      .from('exercises')
-      .select('*')
-      .eq('user_id', session.user.id)
-      .order('name');
-    setAllExercises(exData || []);
 
     // Fetch schedule
     const { data: daysData } = await supabase
@@ -126,6 +118,22 @@ export default function ScheduleBuilder({ session }) {
         exercises: prev[dayId].exercises.filter(e => e.id !== exerciseId)
       }
     }));
+  };
+
+  const moveExerciseInDay = (dayId, index, direction) => {
+    setSchedule(prev => {
+      const list = [...(prev[dayId].exercises || [])];
+      const target = index + direction;
+      if (target < 0 || target >= list.length) return prev;
+      [list[index], list[target]] = [list[target], list[index]];
+      return {
+        ...prev,
+        [dayId]: {
+          ...prev[dayId],
+          exercises: list
+        }
+      };
+    });
   };
 
   const handleSave = async () => {
@@ -261,13 +269,41 @@ export default function ScheduleBuilder({ session }) {
                     </label>
                     <div className="space-y-1 mt-1">
                       {dayData?.exercises?.length > 0 ? (
-                        dayData.exercises.map(ex => (
+                        dayData.exercises.map((ex, exIndex) => (
                           <div key={ex.id} className="flex flex-col bg-[var(--bg-elevated)] p-3 rounded-xl border border-[var(--bg-border)] group/ex transition-all hover:border-[var(--accent-primary)]/30">
-                            <div className="flex justify-between items-center mb-2">
-                              <span className="truncate font-bold text-[var(--text-primary)]">{ex.name}</span>
-                              <button onClick={() => removeExerciseFromDay(day.id, ex.id)} className="text-[var(--text-tertiary)] hover:text-[var(--accent-primary)] ml-2 transition-colors">
-                                <X size={14} />
-                              </button>
+                            <div className="flex justify-between items-center gap-2 mb-2">
+                              <span className="truncate min-w-0 font-bold text-[var(--text-primary)]">{ex.name}</span>
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => moveExerciseInDay(day.id, exIndex, -1)}
+                                  disabled={exIndex === 0}
+                                  aria-label={`Move ${ex.name} up`}
+                                  title="Move up"
+                                  className="p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-25 disabled:pointer-events-none transition-colors"
+                                >
+                                  <ChevronUp size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => moveExerciseInDay(day.id, exIndex, 1)}
+                                  disabled={exIndex === dayData.exercises.length - 1}
+                                  aria-label={`Move ${ex.name} down`}
+                                  title="Move down"
+                                  className="p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-25 disabled:pointer-events-none transition-colors"
+                                >
+                                  <ChevronDown size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeExerciseFromDay(day.id, ex.id)}
+                                  aria-label={`Remove ${ex.name}`}
+                                  title="Remove exercise"
+                                  className="p-0.5 text-[var(--text-tertiary)] hover:text-[var(--accent-primary)] transition-colors"
+                                >
+                                  <X size={14} />
+                                </button>
+                              </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                               <div className="flex items-center gap-1.5">
@@ -351,35 +387,11 @@ export default function ScheduleBuilder({ session }) {
       </div>
 
       {showExerciseModal !== null && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="iron-card w-full max-w-md max-h-[80vh] flex flex-col p-0 overflow-hidden shadow-2xl border-[var(--accent-primary)]/20">
-            <div className="p-4 border-b border-[var(--bg-border)] flex justify-between items-center bg-[var(--bg-elevated)]">
-              <h3 className="m-0 text-xl tracking-widest uppercase">Select Exercise</h3>
-              <button onClick={() => setShowExerciseModal(null)} className="text-[var(--text-secondary)] hover:text-white">
-                <X size={24} />
-              </button>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {allExercises.length > 0 ? (
-                allExercises.map(ex => (
-                  <button 
-                    key={ex.id}
-                    onClick={() => addExerciseToDay(showExerciseModal, ex)}
-                    className="w-full text-left p-3 hover:bg-[var(--bg-elevated)] rounded border border-transparent hover:border-[var(--bg-border)] transition-all group"
-                  >
-                    <div className="font-bold group-hover:text-[var(--accent-primary)] transition-colors">{ex.name}</div>
-                    <div className="text-[10px] font-mono uppercase text-[var(--text-secondary)]">{ex.muscle_group}</div>
-                  </button>
-                ))
-              ) : (
-                <div className="p-10 text-center text-[var(--text-secondary)] font-mono italic">
-                  Library is empty. Create exercises first.
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <ExerciseSelector
+          session={session}
+          onSelect={(ex) => addExerciseToDay(showExerciseModal, ex)}
+          onClose={() => setShowExerciseModal(null)}
+        />
       )}
     </div>
   );

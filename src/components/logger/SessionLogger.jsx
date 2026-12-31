@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
-import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight, Zap, Flame, Trophy, Sparkles, Copy, Check } from 'lucide-react';
+import { ChevronLeft, Plus, Save, Trash2, Search, X, Calendar, ChevronRight, ChevronUp, ChevronDown, Zap, Flame, Trophy, Sparkles, Copy, Check } from 'lucide-react';
 import SetRow from './SetRow';
 import CardioBlock from './CardioBlock';
 import ExerciseSelector from './ExerciseSelector';
@@ -266,6 +266,16 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
     setSessionExercises(newExs);
   };
 
+  const moveExercise = (index, direction) => {
+    setSessionExercises(prev => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
   const createEmptySet = (setNumber) => ({
     id: `temp-${Date.now()}-${Math.random()}`,
     set_number: setNumber,
@@ -423,6 +433,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
       await supabase.from('session_sets').delete().eq('session_id', currentSessionId);
       await supabase.from('cardio_logs').delete().eq('session_id', currentSessionId);
       
+      // shortcut: stagger created_at by 1ms to preserve exercise/set order without a session_sets.order_index migration.
+      const baseTime = Date.now();
       const setsToInsert = [];
       sessionExercises.forEach(ex => {
         ex.sets.forEach(s => {
@@ -433,7 +445,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
             set_number: s.set_number,
             reps: s.reps ? parseInt(s.reps) : null,
             weight: s.weight ? parseFloat(s.weight) : null,
-            rpe: s.rpe ? parseInt(s.rpe) : null
+            rpe: s.rpe ? parseInt(s.rpe) : null,
+            created_at: new Date(baseTime + setsToInsert.length).toISOString()
           });
         });
       });
@@ -629,8 +642,8 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
               >
                 {/* Exercise Header */}
                 <div className="bg-[var(--bg-elevated)] p-3.5 border-b border-[var(--bg-border)] space-y-2">
-                  <div className="flex justify-between items-start">
-                    <div>
+                  <div className="flex justify-between items-start gap-2">
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <h3 className="font-bold tracking-wide text-base m-0 text-white">
                           {ex.exercise_name}
@@ -648,7 +661,29 @@ export default function SessionLogger({ session, workoutName, existingSessionId,
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1 shrink-0">
+                      {/* Reorder exercise */}
+                      <button
+                        type="button"
+                        onClick={() => moveExercise(exIndex, -1)}
+                        disabled={exIndex === 0}
+                        aria-label={`Move ${ex.exercise_name} up`}
+                        title="Move up"
+                        className="p-1 text-[var(--text-secondary)] hover:text-white disabled:opacity-25 disabled:pointer-events-none transition-colors"
+                      >
+                        <ChevronUp size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveExercise(exIndex, 1)}
+                        disabled={exIndex === sessionExercises.length - 1}
+                        aria-label={`Move ${ex.exercise_name} down`}
+                        title="Move down"
+                        className="p-1 text-[var(--text-secondary)] hover:text-white disabled:opacity-25 disabled:pointer-events-none transition-colors"
+                      >
+                        <ChevronDown size={18} />
+                      </button>
+
                       {/* Cookie Jar for this specific movement */}
                       <button
                         type="button"
