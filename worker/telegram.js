@@ -2,6 +2,10 @@ import { toLocalDate } from './normalizer.js';
 
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024; // 8 MB safety limit
 const ALLOWED_MEAL_TYPES = new Set(['breakfast', 'lunch', 'dinner', 'snack', 'unknown']);
+const ALLOWED_CONFIDENCE = new Set(['high', 'medium', 'low']);
+const MAX_BACKDATE_DAYS = 3;
+const MEAL_LIMITS = { calories: 2500, protein_g: 150, carbs_g: 350, fat_g: 150 };
+const MAX_TEMPLATE_MULTIPLIER = 6;
 
 export function uint8ToBase64(bytes) {
   const chunkSize = 0x8000;
@@ -42,6 +46,274 @@ function sanitizeMealType(raw, fallbackHour) {
   return defaultMealTypeByHour(fallbackHour);
 }
 
+function isValidCalendarDate(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || '')) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toISOString().slice(0, 10) === dateStr;
+}
+
+export function daysBetweenDates(dateA, dateB) {
+  const [ya, ma, da] = dateA.split('-').map(Number);
+  const [yb, mb, db] = dateB.split('-').map(Number);
+  return Math.round((Date.UTC(ya, ma - 1, da) - Date.UTC(yb, mb - 1, db)) / 86400000);
+}
+
+function normKey(s) {
+  return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function findTemplate(templates, ref) {
+  const refId = String(ref?.id || '').trim();
+  const refName = normKey(ref?.name);
+  return (templates || []).find((t) => {
+    if (refId && t.id === refId) return true;
+    if (refName && normKey(t.name) === refName) return true;
+    if (refName && Array.isArray(t.aliases) && t.aliases.some((a) => normKey(a) === refName)) {
+      return true;
+    }
+    return false;
+  });
+}
+
+// Compute meal totals deterministically in JS from DB templates + un-templated items[].
+export function resolveMealMacros(parsed, templates = []) {
+  const refs = Array.isArray(parsed.template_refs) ? parsed.template_refs : [];
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const usedTemplates = [];
+  const unmatchedTemplates = [];
+  const invalidMultipliers = [];
+  const matchedKeys = new Map();
+
+  let calories = 0;
+  let protein_g = 0;
+  let carbs_g = 0;
+  let fat_g = 0;
+  let fiber_g = 0;
+  let sugar_g = 0;
+
+  for (const ref of refs) {
+    const tpl = findTemplate(templates, ref);
+    if (!tpl) {
+      unmatchedTemplates.push(String(ref?.name || ref?.id || 'unknown'));
+      continue;
+    }
+    const mult = Number(ref?.multiplier ?? 1);
+    if (!Number.isFinite(mult) || mult <= 0 || mult > MAX_TEMPLATE_MULTIPLIER) {
+      invalidMultipliers.push(`${tpl.name} (x${ref?.multiplier})`);
+      continue;
+    }
+    const scaledCal = (Number(tpl.calories) || 0) * mult;
+    calories += scaledCal;
+    protein_g += (Number(tpl.protein_g) || 0) * mult;
+    carbs_g += (Number(tpl.carbs_g) || 0) * mult;
+    fat_g += (Number(tpl.fat_g) || 0) * mult;
+    fiber_g += (Number(tpl.fiber_g) || 0) * mult;
+    sugar_g += (Number(tpl.sugar_g) || 0) * mult;
+    usedTemplates.push(mult === 1 ? tpl.name : `${mult}x ${tpl.name}`);
+    matchedKeys.set(normKey(tpl.name), scaledCal);
+    for (const a of tpl.aliases || []) matchedKeys.set(normKey(a), scaledCal);
+  }
+
+  // Drop accidental duplicate template rows emitted inside items[].
+  const extraItems = items.filter((item) => {
+    const dupCal = matchedKeys.get(normKey(item.name));
+    if (dupCal === undefined) return true;
+    const itemCal = Number(item.calories) || 0;
+    return dupCal > 0 && Math.abs(itemCal - dupCal) / dupCal > 0.15;
+  });
+
+  if (refs.length > 0 || extraItems.length > 0) {
+    for (const item of extraItems) {
+      calories += round2(item.calories);
+      protein_g += round2(item.protein_g);
+      carbs_g += round2(item.carbs_g);
+      fat_g += round2(item.fat_g);
+      fiber_g += round2(item.fiber_g);
+      sugar_g += round2(item.sugar_g);
+    }
+    // If Gemini populated legacy used_templates without template_refs and zeroed items, fall back to top-level.
+    const hasResolved = usedTemplates.length > 0 || extraItems.length > 0;
+    if (!hasResolved && unmatchedTemplates.length === 0 && invalidMultipliers.length === 0) {
+      calories = parsed.calories;
+      protein_g = parsed.protein_g;
+      carbs_g = parsed.carbs_g;
+      fat_g = parsed.fat_g;
+      fiber_g = parsed.fiber_g;
+      sugar_g = parsed.sugar_g;
+    }
+  } else {
+    calories = parsed.calories;
+    protein_g = parsed.protein_g;
+    carbs_g = parsed.carbs_g;
+    fat_g = parsed.fat_g;
+    fiber_g = parsed.fiber_g;
+    sugar_g = parsed.sugar_g;
+  }
+
+  return {
+    calories: round2(calories),
+    protein_g: round2(protein_g),
+    carbs_g: round2(carbs_g),
+    fat_g: round2(fat_g),
+    fiber_g: round2(fiber_g),
+    sugar_g: round2(sugar_g),
+    used_templates: usedTemplates.length > 0 ? usedTemplates : parsed.used_templates || [],
+    extra_items: extraItems,
+    unmatched_templates: unmatchedTemplates,
+    invalid_multipliers: invalidMultipliers,
+  };
+}
+
+export function evaluateMealGuardrails(meal, todayDate, opts = {}) {
+  const {
+    checkDate = true,
+    unmatchedTemplates = [],
+    invalidMultipliers = [],
+    isTemplate = false,
+  } = opts;
+  const hardWarnings = [];
+  const softWarnings = [];
+
+  if (unmatchedTemplates.length > 0) {
+    hardWarnings.push(`Unmatched template: ${unmatchedTemplates.join(', ')}`);
+  }
+  if (invalidMultipliers.length > 0) {
+    hardWarnings.push(`Invalid template multiplier: ${invalidMultipliers.join(', ')}`);
+  }
+
+  if (checkDate && todayDate && isValidCalendarDate(meal.log_date)) {
+    const diff = daysBetweenDates(meal.log_date, todayDate);
+    if (diff > 0 || diff < -MAX_BACKDATE_DAYS) {
+      hardWarnings.push(`Date ${meal.log_date} is outside the last ${MAX_BACKDATE_DAYS} days`);
+    }
+  }
+
+  const label = isTemplate ? 'Template' : 'Meal';
+  if (meal.calories > MEAL_LIMITS.calories) {
+    hardWarnings.push(`${label} calories (${Math.round(meal.calories)}) > ${MEAL_LIMITS.calories} kcal`);
+  }
+  if (meal.protein_g > MEAL_LIMITS.protein_g) {
+    hardWarnings.push(`Protein (${Math.round(meal.protein_g)}g) > ${MEAL_LIMITS.protein_g}g`);
+  }
+  if (meal.carbs_g > MEAL_LIMITS.carbs_g) {
+    hardWarnings.push(`Carbs (${Math.round(meal.carbs_g)}g) > ${MEAL_LIMITS.carbs_g}g`);
+  }
+  if (meal.fat_g > MEAL_LIMITS.fat_g) {
+    hardWarnings.push(`Fat (${Math.round(meal.fat_g)}g) > ${MEAL_LIMITS.fat_g}g`);
+  }
+  if (meal.sugar_g > meal.carbs_g + 1) {
+    hardWarnings.push(`Sugar (${meal.sugar_g}g) exceeds carbs (${meal.carbs_g}g)`);
+  }
+  if (meal.fiber_g > meal.carbs_g + 1) {
+    hardWarnings.push(`Fiber (${meal.fiber_g}g) exceeds carbs (${meal.carbs_g}g)`);
+  }
+
+  const expectedKcal = 4 * meal.protein_g + 4 * meal.carbs_g + 9 * meal.fat_g;
+  if (expectedKcal >= 50 || meal.calories >= 50) {
+    const diff = Math.abs(meal.calories - expectedKcal);
+    const softTol = Math.max(40, expectedKcal * 0.2);
+    const hardTol = Math.max(80, expectedKcal * 0.35);
+    if (diff > hardTol) {
+      hardWarnings.push(
+        `Macro math mismatch (${Math.round(meal.calories)} vs ~${Math.round(expectedKcal)} kcal from P/C/F)`
+      );
+    } else if (diff > softTol) {
+      softWarnings.push(
+        `Calorie/macro gap (${Math.round(meal.calories)} vs ~${Math.round(expectedKcal)} kcal from P/C/F)`
+      );
+    }
+  }
+
+  if (meal.confidence && meal.confidence !== 'high') {
+    const note = meal.assumptions?.length ? ` — ${meal.assumptions.slice(0, 2).join('; ')}` : '';
+    softWarnings.push(`${meal.confidence[0].toUpperCase()}${meal.confidence.slice(1)} confidence${note}`);
+  }
+
+  return { hardWarnings, softWarnings, requiresConfirm: hardWarnings.length > 0 };
+}
+
+function cleanLine(s, maxLen = 200) {
+  return String(s || '').replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+}
+
+// shortcut: stateless confirmation reads fields from bot message text (no pending_actions table); move to DB if full items[] fidelity is needed on overridden outliers.
+export function formatPendingMealMessage(meal, warnings, source, transcript) {
+  const lines = [
+    '⚠️ Hold on — please check before saving:',
+    ...warnings.map((w) => `• ${w}`),
+    '',
+    `Meal: ${cleanLine(meal.name || 'Logged Meal', 120)}`,
+    `Type: ${meal.meal_type} | Date: ${meal.log_date}`,
+    `Macros: ${meal.calories} kcal | ${meal.protein_g}g P · ${meal.carbs_g}g C · ${meal.fat_g}g F | ${meal.fiber_g}g fiber · ${meal.sugar_g}g sugar`,
+    `Source: ${source}`,
+  ];
+  if (transcript) lines.push(`Heard: ${cleanLine(transcript, 240)}`);
+  return lines.join('\n');
+}
+
+export function parsePendingMealMessage(text) {
+  const s = String(text || '');
+  const name = s.match(/^Meal:\s*(.+)$/m)?.[1]?.trim();
+  const typeDate = s.match(/^Type:\s*(\w+)\s*\|\s*Date:\s*(\d{4}-\d{2}-\d{2})$/m);
+  const macros = s.match(
+    /^Macros:\s*([\d.]+)\s*kcal\s*\|\s*([\d.]+)g\s*P\s*·\s*([\d.]+)g\s*C\s*·\s*([\d.]+)g\s*F\s*\|\s*([\d.]+)g\s*fiber\s*·\s*([\d.]+)g\s*sugar$/m
+  );
+  if (!name || !typeDate || !macros) return null;
+  const source = s.match(/^Source:\s*(\S+)$/m)?.[1]?.trim() || 'telegram_text';
+  const transcript = s.match(/^Heard:\s*(.+)$/m)?.[1]?.trim() || '';
+  return {
+    name,
+    meal_type: typeDate[1],
+    log_date: typeDate[2],
+    calories: round2(macros[1]),
+    protein_g: round2(macros[2]),
+    carbs_g: round2(macros[3]),
+    fat_g: round2(macros[4]),
+    fiber_g: round2(macros[5]),
+    sugar_g: round2(macros[6]),
+    source,
+    transcript,
+  };
+}
+
+export function formatPendingTemplateMessage(tpl, warnings, isOverwrite) {
+  const lines = [isOverwrite ? '⚠️ Template already exists — overwrite?' : '⚠️ Check template before saving:'];
+  if (warnings.length > 0) lines.push(...warnings.map((w) => `• ${w}`));
+  lines.push(
+    '',
+    `Template: ${cleanLine(tpl.name, 100)}`,
+    `Type: ${tpl.meal_type}`,
+    `Macros: ${tpl.calories} kcal | ${tpl.protein_g}g P · ${tpl.carbs_g}g C · ${tpl.fat_g}g F | ${tpl.fiber_g}g fiber · ${tpl.sugar_g}g sugar`
+  );
+  if (tpl.aliases?.length) lines.push(`Aliases: ${tpl.aliases.map((a) => cleanLine(a, 40)).join(', ')}`);
+  return lines.join('\n');
+}
+
+export function parsePendingTemplateMessage(text) {
+  const s = String(text || '');
+  const name = s.match(/^Template:\s*(.+)$/m)?.[1]?.trim();
+  const mealType = s.match(/^Type:\s*(\w+)$/m)?.[1]?.trim() || 'snack';
+  const macros = s.match(
+    /^Macros:\s*([\d.]+)\s*kcal\s*\|\s*([\d.]+)g\s*P\s*·\s*([\d.]+)g\s*C\s*·\s*([\d.]+)g\s*F\s*\|\s*([\d.]+)g\s*fiber\s*·\s*([\d.]+)g\s*sugar$/m
+  );
+  if (!name || !macros) return null;
+  const rawAliases = s.match(/^Aliases:\s*(.+)$/m)?.[1]?.trim() || '';
+  return {
+    name,
+    meal_type: mealType,
+    calories: round2(macros[1]),
+    protein_g: round2(macros[2]),
+    carbs_g: round2(macros[3]),
+    fat_g: round2(macros[4]),
+    fiber_g: round2(macros[5]),
+    sugar_g: round2(macros[6]),
+    aliases: rawAliases
+      ? rawAliases.split(',').map((a) => a.trim()).filter(Boolean).slice(0, 8)
+      : [],
+  };
+}
+
 export function buildGeminiSystemPrompt(templates, todayDate, localHour) {
   const defaultMeal = defaultMealTypeByHour(localHour);
   const templateLines =
@@ -63,11 +335,15 @@ export function buildGeminiSystemPrompt(templates, todayDate, localHour) {
     templateLines,
     '',
     'Rules:',
-    '1. intent="save_template": Use when the user explicitly asks to save/update/remember a meal/recipe (e.g. "save recipe HP smoothie...", or a MyFitnessPal recipe screenshot with caption "save as HP smoothie"). Extract exact macros and clean name + useful short aliases.',
+    '1. intent="save_template": Use when the user explicitly asks to save/update/remember a meal/recipe (e.g. "save recipe HP smoothie...", or a MyFitnessPal recipe screenshot with caption "save as HP smoothie"). Extract exact macros into top-level fields and clean name + useful short aliases.',
     '2. intent="log_weight": Use when the user reports bodyweight (e.g. "weight 62.8", "aaj 63 kg tha"). Return weight_kg in kg (convert lbs if spoken).',
-    '3. intent="log_meal": Use when the user reports food eaten or sends a food/nutrition-label photo. If ANY saved template is referenced (even shorthand, fuzzy pronunciation, or with a multiplier like "2x HP smoothie" or "half HP smoothie"), copy its EXACT scaled macros into the total, list the template name(s) in used_templates, and ONLY estimate un-templated add-ons (e.g. "+ 2 boiled eggs"). For Indian home food without a template, estimate realistically based on typical Indian portion sizes. Write a clean, concise meal name in `name` (e.g. "HP Smoothie + 2 Boiled Eggs" or "100g Paneer, 3 Roti, Dal").',
+    '3. intent="log_meal": Use when the user reports food eaten or sends a food/nutrition-label photo.',
+    '   - If ANY saved template is referenced (even shorthand, fuzzy pronunciation, or with a multiplier like "2x HP smoothie" or "half HP smoothie"), put its exact { id, name, multiplier } in `template_refs` (and template name in `used_templates`). Do NOT do template math yourself and do NOT repeat matched templates inside `items[]`.',
+    '   - Put ONLY un-templated foods in `items[]` with realistic Indian portion estimates (est_grams + macros). The server computes the final meal total in code from `template_refs` + `items[]`.',
+    '   - Write a clean, concise meal title in `name` (e.g. "2x HP Smoothie + 2 Boiled Eggs" or "100g Paneer, 3 Roti, Dal").',
+    '   - Set `confidence`: "high" (exact templates/labels/weighed grams), "medium" (named dishes with typical portion estimates), or "low" (vague description, blurry photo, or unclear quantities). List brief `assumptions` (e.g. "assumed 1 tbsp ghee").',
     '4. intent="unknown": Only if the message has nothing to do with food, recipes, or bodyweight.',
-    '5. Always fill `transcript` with a concise summary of what you heard/read (verbatim for voice). Use YYYY-MM-DD for `log_date` (default today unless user says "yesterday"/"kal" etc.).',
+    '5. Always fill `transcript` with a concise summary of what you heard/read (verbatim for voice). Use YYYY-MM-DD for `log_date` (default today unless user explicitly says "yesterday"/"kal" etc.).',
   ].join('\n');
 }
 
@@ -94,6 +370,40 @@ export const GEMINI_RESPONSE_SCHEMA = {
     sugar_g: { type: 'NUMBER' },
     weight_kg: { type: 'NUMBER' },
     used_templates: { type: 'ARRAY', items: { type: 'STRING' } },
+    template_refs: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          id: { type: 'STRING' },
+          name: { type: 'STRING' },
+          multiplier: { type: 'NUMBER' },
+        },
+        required: ['name', 'multiplier'],
+      },
+    },
+    items: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          est_grams: { type: 'NUMBER' },
+          calories: { type: 'NUMBER' },
+          protein_g: { type: 'NUMBER' },
+          carbs_g: { type: 'NUMBER' },
+          fat_g: { type: 'NUMBER' },
+          fiber_g: { type: 'NUMBER' },
+          sugar_g: { type: 'NUMBER' },
+        },
+        required: ['name', 'calories', 'protein_g', 'carbs_g', 'fat_g'],
+      },
+    },
+    confidence: {
+      type: 'STRING',
+      enum: ['high', 'medium', 'low'],
+    },
+    assumptions: { type: 'ARRAY', items: { type: 'STRING' } },
     reply_note: { type: 'STRING' },
   },
   required: ['intent', 'transcript'],
@@ -104,9 +414,11 @@ export function parseGeminiResponse(rawText, fallbackDate, fallbackHour) {
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '');
-  const parsed = JSON.parse(cleaned);
+  const decoded = JSON.parse(cleaned);
+  const parsed = Array.isArray(decoded) ? decoded[0] || {} : decoded || {};
 
-  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.log_date || '') ? parsed.log_date : fallbackDate;
+  const validDate = isValidCalendarDate(parsed.log_date) ? parsed.log_date : fallbackDate;
+  const rawConfidence = String(parsed.confidence || '').trim().toLowerCase();
   return {
     intent: parsed.intent || 'unknown',
     transcript: String(parsed.transcript || '').trim(),
@@ -125,6 +437,34 @@ export function parseGeminiResponse(rawText, fallbackDate, fallbackHour) {
     weight_kg: parsed.weight_kg ? round2(parsed.weight_kg) : null,
     used_templates: Array.isArray(parsed.used_templates)
       ? parsed.used_templates.map((x) => String(x).trim()).filter(Boolean)
+      : [],
+    template_refs: Array.isArray(parsed.template_refs)
+      ? parsed.template_refs
+          .filter((r) => r && (r.id || r.name))
+          .map((r) => ({
+            id: String(r.id || '').trim(),
+            name: String(r.name || '').trim(),
+            multiplier: Number(r.multiplier ?? 1),
+          }))
+      : [],
+    items: Array.isArray(parsed.items)
+      ? parsed.items
+          .filter((it) => it && it.name)
+          .slice(0, 20)
+          .map((it) => ({
+            name: String(it.name).trim(),
+            est_grams: round2(it.est_grams),
+            calories: round2(it.calories),
+            protein_g: round2(it.protein_g),
+            carbs_g: round2(it.carbs_g),
+            fat_g: round2(it.fat_g),
+            fiber_g: round2(it.fiber_g),
+            sugar_g: round2(it.sugar_g),
+          }))
+      : [],
+    confidence: ALLOWED_CONFIDENCE.has(rawConfidence) ? rawConfidence : 'high',
+    assumptions: Array.isArray(parsed.assumptions)
+      ? parsed.assumptions.map((a) => String(a).trim()).filter(Boolean).slice(0, 5)
       : [],
     reply_note: String(parsed.reply_note || '').trim(),
   };
@@ -212,14 +552,16 @@ async function fetchDayTotals(env, logDate) {
 }
 
 const DEFAULT_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-flash-latest',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-3-flash-preview',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
+  'gemini-3.8-flash',
 ];
 
 export function getGeminiModelChain(env) {
-  const primary = env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const primary = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const extras = env.GEMINI_FALLBACK_MODELS
     ? String(env.GEMINI_FALLBACK_MODELS)
         .split(',')
@@ -229,42 +571,56 @@ export function getGeminiModelChain(env) {
   return Array.from(new Set([primary, ...extras]));
 }
 
-const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_STATUS = new Set([404, 429, 500, 502, 503, 504]);
+const MODEL_ERROR_PATTERN = /not supported|not found|deprecated|unsupported|no longer available/i;
+const PER_MODEL_TIMEOUT_MS = 12000;
 
 async function callGemini(env, systemPrompt, parts) {
   const models = getGeminiModelChain(env);
   let lastError = 'Gemini request failed.';
 
-  for (const model of models) {
+  for (let i = 0; i < models.length; i += 1) {
+    const model = models[i];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': env.GEMINI_API_KEY,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-          responseSchema: GEMINI_RESPONSE_SCHEMA,
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': env.GEMINI_API_KEY,
         },
-      }),
-    });
+        signal: AbortSignal.timeout(PER_MODEL_TIMEOUT_MS),
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+            responseSchema: GEMINI_RESPONSE_SCHEMA,
+          },
+        }),
+      });
+    } catch (err) {
+      lastError = `Gemini (${model}) timeout/network error: ${err?.message || err}`;
+      console.warn(`Retrying with next model after: ${lastError}`);
+      continue;
+    }
 
     if (res.ok) {
       const data = await res.json();
       const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (text) return text;
+      if (text) return { text, model, isFallback: i > 0 };
       lastError = `Gemini (${model}) returned empty response.`;
       continue;
     }
 
     const errText = await res.text().catch(() => '');
     lastError = `Gemini API error (${model} ${res.status}): ${errText.slice(0, 200)}`;
-    if (!RETRYABLE_STATUS.has(res.status)) {
+    const isFallbackable =
+      RETRYABLE_STATUS.has(res.status) ||
+      (res.status === 400 && MODEL_ERROR_PATTERN.test(errText));
+    if (!isFallbackable) {
       throw new Error(lastError);
     }
     console.warn(`Retrying with next model after: ${lastError}`);
@@ -273,12 +629,13 @@ async function callGemini(env, systemPrompt, parts) {
   throw new Error(lastError);
 }
 
-function formatMealConfirmation(parsed, dayTotals, goals, sourceLabel) {
+function formatMealConfirmation(parsed, dayTotals, goals, sourceLabel, meta = {}) {
   const lines = [];
   if (parsed.transcript && sourceLabel === 'Voice') {
     lines.push(`🎙 "${parsed.transcript}"`);
   }
-  lines.push(`✅ Logged (${parsed.meal_type} · ${parsed.log_date})`);
+  const fallbackTag = meta.isFallback && meta.modelUsed ? ` · ⚡ ${meta.modelUsed}` : '';
+  lines.push(`✅ Logged (${parsed.meal_type} · ${parsed.log_date}${fallbackTag})`);
   lines.push(`• ${parsed.name}`);
   lines.push(
     `• ${Math.round(parsed.calories)} kcal | ${Math.round(parsed.protein_g)}g P · ${Math.round(
@@ -287,6 +644,9 @@ function formatMealConfirmation(parsed, dayTotals, goals, sourceLabel) {
   );
   if (parsed.used_templates?.length) {
     lines.push(`📌 Exact template: ${parsed.used_templates.join(', ')}`);
+  }
+  if (meta.warnings?.length) {
+    for (const w of meta.warnings) lines.push(`⚠️ ${w}`);
   }
   if (dayTotals && goals) {
     lines.push(
@@ -421,6 +781,113 @@ async function handleCallbackQuery(env, cb, timeZone) {
     return;
   }
 
+  if (data === 'cancel_msg') {
+    await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Cancelled' });
+    if (messageId) {
+      await telegramApi(env, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: '❌ Cancelled — nothing saved.',
+      });
+    }
+    return;
+  }
+
+  if (data === 'confirm_meal') {
+    const pending = parsePendingMealMessage(cb.message?.text);
+    if (!pending) {
+      await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Could not read meal details' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const externalId = `tg_nut_c_${messageId || cb.id}`;
+    const res = await supabaseFetch(env, 'nutrition_logs?on_conflict=user_id,external_id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([
+        {
+          user_id: env.TARGET_USER_ID,
+          log_date: pending.log_date,
+          external_id: externalId,
+          meal_type: sanitizeMealType(pending.meal_type, getLocalHour(nowIso, timeZone)),
+          name: pending.name,
+          calories: pending.calories,
+          protein_g: pending.protein_g,
+          carbs_g: pending.carbs_g,
+          fat_g: pending.fat_g,
+          fiber_g: pending.fiber_g,
+          sugar_g: pending.sugar_g,
+          recorded_at: nowIso,
+          source: pending.source,
+          raw_payload: {
+            transcript: pending.transcript,
+            confirmed_override: true,
+          },
+        },
+      ]),
+    });
+    if (!res.ok) {
+      await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Save failed' });
+      return;
+    }
+    const [dayTotals, goals] = await Promise.all([fetchDayTotals(env, pending.log_date), fetchGoals(env)]);
+    await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Saved to IronLog' });
+    if (messageId) {
+      await telegramApi(env, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: formatMealConfirmation(pending, dayTotals, goals, 'Confirmed'),
+        reply_markup: {
+          inline_keyboard: [[{ text: '🗑 Undo', callback_data: `undo_nut:${externalId}` }]],
+        },
+      });
+    }
+    return;
+  }
+
+  if (data === 'confirm_tpl') {
+    const pending = parsePendingTemplateMessage(cb.message?.text);
+    if (!pending) {
+      await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Could not read template' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const res = await supabaseFetch(env, 'meal_templates?on_conflict=user_id,name', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([
+        {
+          user_id: env.TARGET_USER_ID,
+          name: pending.name,
+          aliases: pending.aliases,
+          meal_type: sanitizeMealType(pending.meal_type, getLocalHour(nowIso, timeZone)),
+          calories: pending.calories,
+          protein_g: pending.protein_g,
+          carbs_g: pending.carbs_g,
+          fat_g: pending.fat_g,
+          fiber_g: pending.fiber_g,
+          sugar_g: pending.sugar_g,
+          updated_at: nowIso,
+        },
+      ]),
+    });
+    if (!res.ok) {
+      await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Save failed' });
+      return;
+    }
+    await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id, text: `Saved ${pending.name}` });
+    if (messageId) {
+      await telegramApi(env, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `💾 Saved template: ${pending.name}\n${Math.round(pending.calories)} kcal | ${Math.round(
+          pending.protein_g
+        )}g P · ${Math.round(pending.carbs_g)}g C · ${Math.round(pending.fat_g)}g F\nUse /meals anytime for 1-tap logging.`,
+      });
+    }
+    return;
+  }
+
   await telegramApi(env, 'answerCallbackQuery', { callback_query_id: cb.id });
 }
 
@@ -546,7 +1013,7 @@ async function handleMessage(env, msg, timeZone) {
 
   const [templates, goals] = await Promise.all([fetchUserTemplates(env), fetchGoals(env)]);
   const systemPrompt = buildGeminiSystemPrompt(templates, today, localHour);
-  const rawJson = await callGemini(env, systemPrompt, parts);
+  const { text: rawJson, model: modelUsed, isFallback } = await callGemini(env, systemPrompt, parts);
   const parsed = parseGeminiResponse(rawJson, today, localHour);
 
   if (parsed.intent === 'save_template') {
@@ -554,6 +1021,27 @@ async function handleMessage(env, msg, timeZone) {
       await telegramApi(env, 'sendMessage', {
         chat_id: chatId,
         text: 'Could not read template name. Try: "save recipe HP smoothie: 650 kcal, 45g P, 70g C, 18g F"',
+      });
+      return;
+    }
+    const isOverwrite = templates.some((t) => normKey(t.name) === normKey(parsed.name));
+    const tplGuard = evaluateMealGuardrails(parsed, today, { checkDate: false, isTemplate: true });
+    if (isOverwrite || tplGuard.requiresConfirm) {
+      await telegramApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: formatPendingTemplateMessage(
+          parsed,
+          [...tplGuard.hardWarnings, ...tplGuard.softWarnings],
+          isOverwrite
+        ),
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '✅ Save template', callback_data: 'confirm_tpl' },
+              { text: '❌ Cancel', callback_data: 'cancel_msg' },
+            ],
+          ],
+        },
       });
       return;
     }
@@ -580,9 +1068,10 @@ async function handleMessage(env, msg, timeZone) {
       const errText = await res.text().catch(() => '');
       throw new Error(`Failed saving template (${res.status}): ${errText.slice(0, 200)}`);
     }
+    const fallbackTag = isFallback ? ` (⚡ ${modelUsed})` : '';
     await telegramApi(env, 'sendMessage', {
       chat_id: chatId,
-      text: `💾 Saved template: ${parsed.name}\n${Math.round(parsed.calories)} kcal | ${Math.round(
+      text: `💾 Saved template: ${parsed.name}${fallbackTag}\n${Math.round(parsed.calories)} kcal | ${Math.round(
         parsed.protein_g
       )}g P · ${Math.round(parsed.carbs_g)}g C · ${Math.round(parsed.fat_g)}g F\nUse /meals anytime for 1-tap logging.`,
     });
@@ -594,6 +1083,14 @@ async function handleMessage(env, msg, timeZone) {
       await telegramApi(env, 'sendMessage', {
         chat_id: chatId,
         text: 'Could not parse a valid weight in kg (20–300). Try: "weight 62.8"',
+      });
+      return;
+    }
+    const dateDiff = daysBetweenDates(parsed.log_date, today);
+    if (dateDiff > 0 || dateDiff < -MAX_BACKDATE_DAYS) {
+      await telegramApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: `⚠️ Weight not saved — date ${parsed.log_date} is outside the last ${MAX_BACKDATE_DAYS} days (today is ${today}). Resend with the right date.`,
       });
       return;
     }
@@ -624,7 +1121,26 @@ async function handleMessage(env, msg, timeZone) {
   }
 
   if (parsed.intent === 'log_meal') {
-    if (parsed.calories === 0 && parsed.protein_g === 0 && parsed.carbs_g === 0 && parsed.fat_g === 0) {
+    const resolved = resolveMealMacros(parsed, templates);
+    const meal = {
+      ...parsed,
+      calories: resolved.calories,
+      protein_g: resolved.protein_g,
+      carbs_g: resolved.carbs_g,
+      fat_g: resolved.fat_g,
+      fiber_g: resolved.fiber_g,
+      sugar_g: resolved.sugar_g,
+      used_templates: resolved.used_templates,
+    };
+
+    if (
+      meal.calories === 0 &&
+      meal.protein_g === 0 &&
+      meal.carbs_g === 0 &&
+      meal.fat_g === 0 &&
+      resolved.unmatched_templates.length === 0 &&
+      resolved.invalid_multipliers.length === 0
+    ) {
       await telegramApi(env, 'sendMessage', {
         chat_id: chatId,
         text: `🤔 Heard "${parsed.transcript || text}", but couldn't estimate macros. Try adding portion sizes.`,
@@ -632,9 +1148,38 @@ async function handleMessage(env, msg, timeZone) {
       return;
     }
 
+    const guard = evaluateMealGuardrails(meal, today, {
+      unmatchedTemplates: resolved.unmatched_templates,
+      invalidMultipliers: resolved.invalid_multipliers,
+    });
+
+    if (guard.requiresConfirm) {
+      await telegramApi(env, 'sendMessage', {
+        chat_id: chatId,
+        text: formatPendingMealMessage(
+          meal,
+          [...guard.hardWarnings, ...guard.softWarnings],
+          source,
+          parsed.transcript
+        ),
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '✅ Save anyway', callback_data: 'confirm_meal' },
+              { text: '❌ Cancel', callback_data: 'cancel_msg' },
+            ],
+          ],
+        },
+      });
+      return;
+    }
+
     const externalId = `tg_nut_${msg.message_id}`;
     const finalSource =
-      source === 'telegram_text' && parsed.used_templates.length > 0 && !/\+|and|plus|with|aur/i.test(parsed.name)
+      source === 'telegram_text' &&
+      meal.used_templates.length > 0 &&
+      resolved.extra_items.length === 0 &&
+      !/\+|and|plus|with|aur/i.test(meal.name)
         ? 'telegram_template'
         : source;
 
@@ -644,21 +1189,28 @@ async function handleMessage(env, msg, timeZone) {
       body: JSON.stringify([
         {
           user_id: env.TARGET_USER_ID,
-          log_date: parsed.log_date,
+          log_date: meal.log_date,
           external_id: externalId,
-          meal_type: parsed.meal_type,
-          name: parsed.name || 'Logged Meal',
-          calories: parsed.calories,
-          protein_g: parsed.protein_g,
-          carbs_g: parsed.carbs_g,
-          fat_g: parsed.fat_g,
-          fiber_g: parsed.fiber_g,
-          sugar_g: parsed.sugar_g,
+          meal_type: meal.meal_type,
+          name: meal.name || 'Logged Meal',
+          calories: meal.calories,
+          protein_g: meal.protein_g,
+          carbs_g: meal.carbs_g,
+          fat_g: meal.fat_g,
+          fiber_g: meal.fiber_g,
+          sugar_g: meal.sugar_g,
           recorded_at: nowIso,
           source: finalSource,
           raw_payload: {
             transcript: parsed.transcript,
-            used_templates: parsed.used_templates,
+            items: resolved.extra_items,
+            template_refs: parsed.template_refs,
+            used_templates: meal.used_templates,
+            confidence: parsed.confidence,
+            assumptions: parsed.assumptions,
+            model_used: modelUsed,
+            used_fallback: isFallback,
+            warnings: guard.softWarnings,
             telegram_message_id: msg.message_id,
           },
         },
@@ -669,10 +1221,14 @@ async function handleMessage(env, msg, timeZone) {
       throw new Error(`Meal save failed (${res.status}): ${errText.slice(0, 200)}`);
     }
 
-    const dayTotals = await fetchDayTotals(env, parsed.log_date);
+    const dayTotals = await fetchDayTotals(env, meal.log_date);
     await telegramApi(env, 'sendMessage', {
       chat_id: chatId,
-      text: formatMealConfirmation(parsed, dayTotals, goals, sourceLabel),
+      text: formatMealConfirmation(meal, dayTotals, goals, sourceLabel, {
+        isFallback,
+        modelUsed,
+        warnings: guard.softWarnings,
+      }),
       reply_markup: {
         inline_keyboard: [[{ text: '🗑 Undo', callback_data: `undo_nut:${externalId}` }]],
       },
